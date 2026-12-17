@@ -22,6 +22,9 @@ import org.apache.arrow.memory.BufferAllocator;
 
 /** Service provider for the Java FFM ADBC driver. */
 public final class FfmDriverFactory implements AdbcDriverFactory {
+  /** Create a provider for discovery by the Java ADBC driver manager. */
+  public FfmDriverFactory() {}
+
   @Override
   public AdbcDriver getDriver(BufferAllocator allocator) {
     return new FfmDriver(allocator);

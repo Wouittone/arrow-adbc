@@ -21,8 +21,8 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.arrow.adbc.core.AdbcConnection;
 import org.apache.arrow.adbc.core.AdbcException;
@@ -54,14 +54,12 @@ final class FfmConnection implements AdbcConnection {
   private final FfmDatabase parent;
   private final Arena arena;
   private final MemorySegment handle;
-  private final Set<FfmStatement> statements = new LinkedHashSet<>();
-  private final Set<ArrowReader> readers = new LinkedHashSet<>();
-  private final Set<Arena> readerArenas = new LinkedHashSet<>();
+  private final Set<FfmStatement> statements = ConcurrentHashMap.newKeySet();
+  private final Set<ArrowReader> readers = ConcurrentHashMap.newKeySet();
   private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock(true);
-  private boolean closed;
+  private volatile boolean closed;
 
-  FfmConnection(
-      BufferAllocator allocator, FfmDatabase parent, Arena arena, MemorySegment handle) {
+  FfmConnection(BufferAllocator allocator, FfmDatabase parent, Arena arena, MemorySegment handle) {
     this.allocator = allocator;
     this.parent = parent;
     this.arena = arena;
@@ -69,7 +67,7 @@ final class FfmConnection implements AdbcConnection {
   }
 
   @Override
-  public synchronized AdbcStatement createStatement() throws AdbcException {
+  public synchronized FfmStatement createStatement() throws AdbcException {
     ensureOpen();
     Arena statementArena = NativeAdbc.newObjectArena();
     MemorySegment statement = NativeAdbc.newAdbcObject(statementArena);
@@ -99,14 +97,44 @@ final class FfmConnection implements AdbcConnection {
   @Override
   public AdbcStatement bulkIngest(String targetTableName, BulkIngestMode mode)
       throws AdbcException {
-    throw AdbcException.notImplemented("[ffm] bulk ingestion is not implemented");
+    return bulkIngest(targetTableName, mode, new IngestOption[0]);
   }
 
   @Override
   public AdbcStatement bulkIngest(
-      String targetTableName, BulkIngestMode mode, IngestOption... options)
-      throws AdbcException {
-    throw AdbcException.notImplemented("[ffm] bulk ingestion is not implemented");
+      String targetTableName, BulkIngestMode mode, IngestOption... options) throws AdbcException {
+    FfmStatement statement = createStatement();
+    try {
+      statement.setOption(
+          new TypedKey<>("adbc.ingest.target_table", String.class), targetTableName);
+      statement.setOption(
+          new TypedKey<>("adbc.ingest.mode", String.class),
+          "adbc.ingest.mode." + mode.name().toLowerCase(java.util.Locale.ROOT));
+      for (IngestOption option : options) {
+        if (option instanceof IngestOption.TemporaryIngestOption temp) {
+          statement.setOption(
+              new TypedKey<>("adbc.ingest.temporary", Boolean.class), temp.isTemporary());
+        } else if (option instanceof IngestOption.TargetNamespaceIngestOption ns) {
+          if (ns.getTargetCatalog() != null) {
+            statement.setOption(
+                new TypedKey<>("adbc.ingest.target_catalog", String.class), ns.getTargetCatalog());
+          }
+          if (ns.getTargetDbSchema() != null) {
+            statement.setOption(
+                new TypedKey<>("adbc.ingest.target_db_schema", String.class),
+                ns.getTargetDbSchema());
+          }
+        }
+      }
+      return statement;
+    } catch (AdbcException | RuntimeException e) {
+      try {
+        statement.close();
+      } catch (AdbcException close) {
+        e.addSuppressed(close);
+      }
+      throw e;
+    }
   }
 
   @Override
@@ -168,7 +196,7 @@ final class FfmConnection implements AdbcConnection {
     try (ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
       NativeAdbc.connectionGetTableSchema(
           handle, catalog, dbSchema, tableName, schema.memoryAddress());
-      return Data.importSchema(allocator, schema);
+      return Data.importSchema(allocator, schema, null);
     }
   }
 
@@ -186,12 +214,7 @@ final class FfmConnection implements AdbcConnection {
     return importStream(
         stream ->
             NativeAdbc.connectionGetStatistics(
-                handle,
-                catalogPattern,
-                dbSchemaPattern,
-                tableNamePattern,
-                approximate,
-                stream));
+                handle, catalogPattern, dbSchemaPattern, tableNamePattern, approximate, stream));
   }
 
   @Override
@@ -203,53 +226,32 @@ final class FfmConnection implements AdbcConnection {
   @Override
   public synchronized ArrowReader readPartition(ByteBuffer descriptor) throws AdbcException {
     ensureOpen();
-    ByteBuffer view = descriptor.duplicate();
-    byte[] bytes = new byte[view.remaining()];
-    view.get(bytes);
-    Arena descriptorArena = NativeAdbc.newObjectArena();
+    Arena scratch = Arena.ofShared();
     try {
-      MemorySegment nativeDescriptor = descriptorArena.allocate(bytes.length, 1);
-      nativeDescriptor.copyFrom(MemorySegment.ofArray(bytes));
-      ArrowReader reader = importStream(
-          stream ->
-              NativeAdbc.connectionReadPartition(
-                  handle, nativeDescriptor, bytes.length, stream));
-      try {
-        ensureOpen();
-        readerArenas.add(descriptorArena);
-      } catch (AdbcException e) {
-        try {
-          reader.close();
-        } catch (IOException closeError) {
-          e.addSuppressed(closeError);
-        }
-        throw e;
-      }
-      return reader;
+      MemorySegment data =
+          scratch.allocateFrom(
+              java.lang.foreign.ValueLayout.JAVA_BYTE,
+              MemorySegment.ofBuffer(descriptor),
+              java.lang.foreign.ValueLayout.JAVA_BYTE,
+              0,
+              descriptor.remaining());
+      return importStream(
+          stream -> NativeAdbc.connectionReadPartition(handle, data, data.byteSize(), stream),
+          scratch::close);
     } catch (AdbcException | RuntimeException e) {
-      descriptorArena.close();
+      scratch.close();
       throw e;
     }
   }
 
   private ArrowReader importStream(StreamCall call) throws AdbcException {
+    return importStream(call, () -> {});
+  }
+
+  private ArrowReader importStream(StreamCall call, Runnable cleanup) throws AdbcException {
     try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
       call.invoke(stream.memoryAddress());
-      ArrowReader reader = Data.importArrayStream(allocator, stream);
-      synchronized (this) {
-        try {
-          ensureOpen();
-        } catch (AdbcException e) {
-          try {
-            reader.close();
-          } catch (IOException closeError) {
-            e.addSuppressed(closeError);
-          }
-          throw e;
-        }
-        readers.add(reader);
-      }
-      return reader;
+      return new FfmReader(allocator, Data.importArrayStream(allocator, stream), readers, cleanup);
     }
   }
 
@@ -290,10 +292,11 @@ final class FfmConnection implements AdbcConnection {
       return null;
     }
     return switch (value) {
+      case "adbc.connection.transaction.isolation.default" -> IsolationLevel.DEFAULT;
+      case "adbc.connection.transaction.isolation.linearizable" -> IsolationLevel.LINEARIZABLE;
       case "adbc.connection.transaction.isolation.read_uncommitted" ->
           IsolationLevel.READ_UNCOMMITTED;
-      case "adbc.connection.transaction.isolation.read_committed" ->
-          IsolationLevel.READ_COMMITTED;
+      case "adbc.connection.transaction.isolation.read_committed" -> IsolationLevel.READ_COMMITTED;
       case "adbc.connection.transaction.isolation.repeatable_read" ->
           IsolationLevel.REPEATABLE_READ;
       case "adbc.connection.transaction.isolation.snapshot" -> IsolationLevel.SNAPSHOT;
@@ -309,10 +312,11 @@ final class FfmConnection implements AdbcConnection {
         level == null
             ? null
             : switch (level) {
+              case DEFAULT -> "adbc.connection.transaction.isolation.default";
+              case LINEARIZABLE -> "adbc.connection.transaction.isolation.linearizable";
               case READ_UNCOMMITTED -> "adbc.connection.transaction.isolation.read_uncommitted";
               case READ_COMMITTED -> "adbc.connection.transaction.isolation.read_committed";
-              case REPEATABLE_READ ->
-                  "adbc.connection.transaction.isolation.repeatable_read";
+              case REPEATABLE_READ -> "adbc.connection.transaction.isolation.repeatable_read";
               case SNAPSHOT -> "adbc.connection.transaction.isolation.snapshot";
               case SERIALIZABLE -> "adbc.connection.transaction.isolation.serializable";
             };
@@ -355,11 +359,11 @@ final class FfmConnection implements AdbcConnection {
     FfmOptions.set("Connection", handle, key, value);
   }
 
-  synchronized void release(FfmStatement statement) {
+  void release(FfmStatement statement) {
     statements.remove(statement);
   }
 
-  synchronized void ensureOpen() throws AdbcException {
+  void ensureOpen() throws AdbcException {
     parent.ensureOpen();
     if (closed) {
       throw AdbcException.invalidState("[ffm] connection is closed");
@@ -367,19 +371,15 @@ final class FfmConnection implements AdbcConnection {
   }
 
   @Override
-  public void close() throws AdbcException {
+  public synchronized void close() throws AdbcException {
     ArrayList<FfmStatement> openStatements;
     ArrayList<ArrowReader> openReaders;
-    ArrayList<Arena> openReaderArenas;
-    synchronized (this) {
-      if (closed) {
-        return;
-      }
-      closed = true;
-      openStatements = new ArrayList<>(statements);
-      openReaders = new ArrayList<>(readers);
-      openReaderArenas = new ArrayList<>(readerArenas);
+    if (closed) {
+      return;
     }
+    closed = true;
+    openStatements = new ArrayList<>(statements);
+    openReaders = new ArrayList<>(readers);
     AdbcException failure = null;
     for (FfmStatement statement : openStatements) {
       try {
@@ -403,10 +403,6 @@ final class FfmConnection implements AdbcConnection {
         }
       }
     }
-    synchronized (this) {
-      readers.clear();
-      readerArenas.clear();
-    }
     lifecycleLock.writeLock().lock();
     try {
       NativeAdbc.connectionRelease(handle);
@@ -418,9 +414,6 @@ final class FfmConnection implements AdbcConnection {
       }
     } finally {
       lifecycleLock.writeLock().unlock();
-      for (Arena readerArena : openReaderArenas) {
-        readerArena.close();
-      }
       arena.close();
       parent.release(this);
     }

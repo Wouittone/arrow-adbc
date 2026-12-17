@@ -21,8 +21,10 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
+import java.util.Iterator;
+import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.arrow.adbc.core.AdbcException;
 import org.apache.arrow.adbc.core.AdbcStatement;
@@ -41,14 +43,13 @@ final class FfmStatement implements AdbcStatement {
   private final FfmConnection parent;
   private final Arena arena;
   private final MemorySegment handle;
-  private final Set<ArrowReader> readers = new LinkedHashSet<>();
+  private final Set<ArrowReader> readers = ConcurrentHashMap.newKeySet();
   private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock(true);
   private VectorSchemaRoot bindRoot;
   private ArrowReader bindReader;
-  private boolean closed;
+  private volatile boolean closed;
 
-  FfmStatement(
-      BufferAllocator allocator, FfmConnection parent, Arena arena, MemorySegment handle) {
+  FfmStatement(BufferAllocator allocator, FfmConnection parent, Arena arena, MemorySegment handle) {
     this.allocator = allocator;
     this.parent = parent;
     this.arena = arena;
@@ -116,17 +117,85 @@ final class FfmStatement implements AdbcStatement {
     if (bindRoot != null) {
       try (ArrowArray batch = ArrowArray.allocateNew(allocator);
           ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, bindRoot.getSchema(), null, schema);
-        Data.exportVectorSchemaRoot(allocator, bindRoot, null, batch);
-        NativeAdbc.statementBind(handle, batch.memoryAddress(), schema.memoryAddress());
+        try {
+          Data.exportSchema(allocator, bindRoot.getSchema(), null, schema);
+          Data.exportVectorSchemaRoot(allocator, bindRoot, null, batch);
+          NativeAdbc.statementBind(handle, batch.memoryAddress(), schema.memoryAddress());
+        } catch (AdbcException | RuntimeException e) {
+          if (batch.snapshot().release != 0) batch.release();
+          if (schema.snapshot().release != 0) schema.release();
+          throw e;
+        }
       }
     } else if (bindReader != null) {
       try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
         Data.exportArrayStream(allocator, bindReader, stream);
-        NativeAdbc.statementBindStream(handle, stream.memoryAddress());
         bindReader = null;
+        try {
+          NativeAdbc.statementBindStream(handle, stream.memoryAddress());
+        } catch (AdbcException | RuntimeException e) {
+          if (stream.snapshot().release != 0) stream.release();
+          throw e;
+        }
       }
     }
+  }
+
+  @Override
+  public synchronized PartitionResult executePartitioned() throws AdbcException {
+    ensureOpen();
+    exportBind();
+    return nextPartition();
+  }
+
+  private synchronized PartitionResult nextPartition() throws AdbcException {
+    ensureOpen();
+    try (ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
+      var result = NativeAdbc.executePartitions(handle, schema.memoryAddress());
+      Schema imported =
+          schema.snapshot().release == 0 ? null : Data.importSchema(allocator, schema, null);
+      return new PartitionResult(imported, result.rows(), result.descriptors());
+    }
+  }
+
+  @Override
+  public double getProgress() throws AdbcException {
+    return getOption(new TypedKey<>("adbc.statement.exec.progress", Double.class));
+  }
+
+  @Override
+  public double getMaxProgress() throws AdbcException {
+    return getOption(new TypedKey<>("adbc.statement.exec.max_progress", Double.class));
+  }
+
+  @Override
+  public synchronized Iterator<PartitionResult> pollPartitioned() throws AdbcException {
+    ensureOpen();
+    exportBind();
+    setOption(new TypedKey<>("adbc.statement.exec.incremental", Boolean.class), true);
+    return new Iterator<>() {
+      private PartitionResult pending;
+
+      @Override
+      public boolean hasNext() {
+        if (pending == null) {
+          try {
+            pending = nextPartition();
+          } catch (AdbcException e) {
+            throw new IllegalStateException(e);
+          }
+        }
+        return !pending.getPartitionDescriptors().isEmpty();
+      }
+
+      @Override
+      public PartitionResult next() {
+        if (!hasNext()) throw new NoSuchElementException();
+        PartitionResult result = pending;
+        pending = null;
+        return result;
+      }
+    };
   }
 
   @Override
@@ -135,19 +204,17 @@ final class FfmStatement implements AdbcStatement {
     exportBind();
     try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
       long rowsAffected = NativeAdbc.statementExecuteQuery(handle, stream.memoryAddress());
-      ArrowReader reader = Data.importArrayStream(allocator, stream);
-      readers.add(reader);
+      ArrowReader reader =
+          new FfmReader(allocator, Data.importArrayStream(allocator, stream), readers, () -> {});
       return new QueryResult(rowsAffected, reader);
     }
   }
 
   @Override
   public synchronized UpdateResult executeUpdate() throws AdbcException {
-    try (QueryResult result = executeQuery()) {
-      return new UpdateResult(result.getAffectedRows());
-    } catch (IOException e) {
-      throw AdbcException.internal("[ffm] failed to close update result stream").withCause(e);
-    }
+    ensureOpen();
+    exportBind();
+    return new UpdateResult(NativeAdbc.statementExecuteQuery(handle, 0));
   }
 
   @Override
@@ -156,7 +223,7 @@ final class FfmStatement implements AdbcStatement {
     exportBind();
     try (ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
       NativeAdbc.statementExecuteSchema(handle, schema.memoryAddress());
-      return Data.importSchema(allocator, schema);
+      return Data.importSchema(allocator, schema, null);
     }
   }
 
@@ -165,7 +232,7 @@ final class FfmStatement implements AdbcStatement {
     ensureOpen();
     try (ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
       NativeAdbc.statementGetParameterSchema(handle, schema.memoryAddress());
-      return Data.importSchema(allocator, schema);
+      return Data.importSchema(allocator, schema, null);
     }
   }
 
@@ -187,7 +254,7 @@ final class FfmStatement implements AdbcStatement {
     FfmOptions.set("Statement", handle, key, value);
   }
 
-  synchronized void ensureOpen() throws AdbcException {
+  void ensureOpen() throws AdbcException {
     parent.ensureOpen();
     if (closed) {
       throw AdbcException.invalidState("[ffm] statement is closed");
@@ -195,19 +262,17 @@ final class FfmStatement implements AdbcStatement {
   }
 
   @Override
-  public void close() throws AdbcException {
+  public synchronized void close() throws AdbcException {
     ArrowReader inputReader;
     ArrayList<ArrowReader> openReaders;
-    synchronized (this) {
-      if (closed) {
-        return;
-      }
-      closed = true;
-      inputReader = bindReader;
-      bindReader = null;
-      bindRoot = null;
-      openReaders = new ArrayList<>(readers);
+    if (closed) {
+      return;
     }
+    closed = true;
+    inputReader = bindReader;
+    bindReader = null;
+    bindRoot = null;
+    openReaders = new ArrayList<>(readers);
     AdbcException failure = null;
     if (inputReader != null) {
       try {
@@ -228,9 +293,6 @@ final class FfmStatement implements AdbcStatement {
           failure.addSuppressed(closeError);
         }
       }
-    }
-    synchronized (this) {
-      readers.clear();
     }
     lifecycleLock.writeLock().lock();
     try {

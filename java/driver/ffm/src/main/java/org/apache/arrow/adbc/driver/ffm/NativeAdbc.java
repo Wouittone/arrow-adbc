@@ -24,11 +24,16 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import org.apache.arrow.adbc.core.AdbcException;
 import org.apache.arrow.adbc.core.AdbcStatusCode;
+import org.apache.arrow.adbc.core.ErrorDetail;
+import org.apache.arrow.adbc.core.PartitionDescriptor;
 
 /** Low-level ADBC driver-manager calls. Struct layouts are derived from the ADBC C headers. */
 final class NativeAdbc {
@@ -37,6 +42,16 @@ final class NativeAdbc {
   private static final ValueLayout.OfInt C_INT = ValueLayout.JAVA_INT;
   private static final ValueLayout.OfLong C_INT64 = ValueLayout.JAVA_LONG;
   private static final ValueLayout.OfLong C_SIZE_T;
+  // AdbcPartitions and AdbcErrorDetail, in field order from arrow-adbc/adbc.h.
+  private static final MemoryLayout PARTITIONS =
+      MemoryLayout.structLayout(
+          ValueLayout.JAVA_LONG,
+          ValueLayout.ADDRESS,
+          ValueLayout.ADDRESS,
+          ValueLayout.ADDRESS,
+          ValueLayout.ADDRESS);
+  private static final MemoryLayout DETAIL =
+      MemoryLayout.structLayout(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG);
   private static final MemoryLayout ERROR_LAYOUT =
       MemoryLayout.structLayout(
           ValueLayout.ADDRESS.withName("message"),
@@ -46,15 +61,23 @@ final class NativeAdbc {
           ValueLayout.ADDRESS.withName("release"),
           ValueLayout.ADDRESS.withName("private_data"),
           ValueLayout.ADDRESS.withName("private_driver"));
-  private static final long ERROR_MESSAGE_OFFSET = ERROR_LAYOUT.byteOffset(
-      MemoryLayout.PathElement.groupElement("message"));
-  private static final long ERROR_VENDOR_OFFSET = ERROR_LAYOUT.byteOffset(
-      MemoryLayout.PathElement.groupElement("vendor_code"));
-  private static final long ERROR_SQLSTATE_OFFSET = ERROR_LAYOUT.byteOffset(
-      MemoryLayout.PathElement.groupElement("sqlstate"));
-  private static final long ERROR_RELEASE_OFFSET = ERROR_LAYOUT.byteOffset(
-      MemoryLayout.PathElement.groupElement("release"));
-  private static final SymbolLookup LOOKUP;
+  private static final long ERROR_MESSAGE_OFFSET =
+      ERROR_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("message"));
+  private static final long ERROR_VENDOR_OFFSET =
+      ERROR_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("vendor_code"));
+  private static final long ERROR_SQLSTATE_OFFSET =
+      ERROR_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("sqlstate"));
+  private static final long ERROR_RELEASE_OFFSET =
+      ERROR_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("release"));
+  private static SymbolLookup lookup;
+  private static String loadedManager;
+  private static final ConcurrentHashMap<String, MethodHandle> FUNCTIONS =
+      new ConcurrentHashMap<>();
+  // ADBC_LOAD_FLAG_DEFAULT in adbc_driver_manager.h
+  private static final int SEARCH_ENV = 1,
+      SEARCH_USER = 2,
+      SEARCH_SYSTEM = 4,
+      ALLOW_RELATIVE_PATHS = 8;
 
   static {
     MemoryLayout sizeT = LINKER.canonicalLayouts().get("size_t");
@@ -67,20 +90,45 @@ final class NativeAdbc {
       throw new ExceptionInInitializerError(
           "Unsupported C ABI: expected 64-bit pointers and the ADBC 1.1 AdbcError layout");
     }
+  }
 
-    String managerPath = System.getProperty("arrow.adbc.driver.ffm.manager.path");
+  static synchronized void load(String path) throws AdbcException {
     try {
-      if (managerPath == null || managerPath.isBlank()) {
-        System.loadLibrary("adbc_driver_manager");
-      } else {
-        System.load(managerPath);
+      Path explicit = path == null || path.isBlank() ? null : Path.of(path).normalize();
+      if (explicit != null && !explicit.isAbsolute()) {
+        throw AdbcException.invalidArgument("ffm.manager_path must be absolute");
       }
-    } catch (UnsatisfiedLinkError e) {
-      throw new ExceptionInInitializerError(
-          "Could not load the ADBC driver manager. Set "
-              + "arrow.adbc.driver.ffm.manager.path to its absolute path.");
+      String manager =
+          explicit == null ? System.mapLibraryName("adbc_driver_manager") : explicit.toString();
+      if (lookup != null) {
+        if (!manager.equals(loadedManager)) {
+          throw AdbcException.invalidState("Already using ADBC manager " + loadedManager);
+        }
+        return;
+      }
+      Arena lifetime = Arena.ofAuto();
+      SymbolLookup candidate =
+          explicit == null
+              ? SymbolLookup.libraryLookup(manager, lifetime)
+              : SymbolLookup.libraryLookup(explicit, lifetime);
+      for (String required :
+          List.of(
+              "AdbcDatabaseNew",
+              "AdbcDatabaseRelease",
+              "AdbcDatabaseInit",
+              "AdbcDriverManagerDatabaseSetLoadFlags",
+              "AdbcDatabaseSetOption")) {
+        if (candidate.find(required).isEmpty()) {
+          throw AdbcException.invalidArgument("Missing ADBC symbol " + required + " in " + manager);
+        }
+      }
+      loadedManager = manager;
+      lookup = candidate;
+    } catch (IllegalArgumentException | UnsatisfiedLinkError | IllegalCallerException e) {
+      throw AdbcException.io(
+              "Cannot load ADBC manager " + path + ". Check ffm.manager_path and native access.")
+          .withCause(e);
     }
-    LOOKUP = SymbolLookup.loaderLookup();
   }
 
   private NativeAdbc() {}
@@ -90,18 +138,17 @@ final class NativeAdbc {
   }
 
   static MemorySegment newAdbcObject(Arena arena) {
-    return arena.allocate(2 * ValueLayout.ADDRESS.byteSize(), ValueLayout.ADDRESS.byteAlignment())
+    return arena
+        .allocate(2 * ValueLayout.ADDRESS.byteSize(), ValueLayout.ADDRESS.byteAlignment())
         .fill((byte) 0);
   }
 
-  static MemorySegment cString(Arena arena, String value) {
+  static MemorySegment cString(Arena arena, String value) throws AdbcException {
     if (value == null) {
       return MemorySegment.NULL;
     }
-    MemorySegment result =
-        arena.allocate(value.getBytes(StandardCharsets.UTF_8).length + 1L, 1);
-    result.setString(0, value, StandardCharsets.UTF_8);
-    return result;
+    if (value.indexOf('\0') >= 0) throw AdbcException.invalidArgument("NUL in C string");
+    return arena.allocateFrom(value);
   }
 
   static MemorySegment pointer(long address) {
@@ -116,7 +163,7 @@ final class NativeAdbc {
     status(
         "AdbcDriverManagerDatabaseSetLoadFlags",
         arg(ValueLayout.ADDRESS, database),
-        arg(C_INT, 15));
+        arg(C_INT, SEARCH_ENV | SEARCH_USER | SEARCH_SYSTEM | ALLOW_RELATIVE_PATHS));
   }
 
   static void setAdditionalSearchPath(MemorySegment database, String path) throws AdbcException {
@@ -175,8 +222,7 @@ final class NativeAdbc {
     status("AdbcConnectionRollback", arg(ValueLayout.ADDRESS, connection));
   }
 
-  static void statementNew(MemorySegment connection, MemorySegment statement)
-      throws AdbcException {
+  static void statementNew(MemorySegment connection, MemorySegment statement) throws AdbcException {
     status(
         "AdbcStatementNew",
         arg(ValueLayout.ADDRESS, connection),
@@ -235,8 +281,8 @@ final class NativeAdbc {
         arg(ValueLayout.ADDRESS, pointer(schemaAddress)));
   }
 
-  static void statementBind(
-      MemorySegment statement, long arrayAddress, long schemaAddress) throws AdbcException {
+  static void statementBind(MemorySegment statement, long arrayAddress, long schemaAddress)
+      throws AdbcException {
     status(
         "AdbcStatementBind",
         arg(ValueLayout.ADDRESS, statement),
@@ -286,29 +332,10 @@ final class NativeAdbc {
 
   static String getOption(String objectKind, MemorySegment object, String key)
       throws AdbcException {
-    try (Arena arena = Arena.ofConfined()) {
-      MemorySegment buffer = arena.allocate(64 * 1024L, 1);
-      MemorySegment length = arena.allocate(C_SIZE_T);
-      length.set(C_SIZE_T, 0, buffer.byteSize());
-      MemorySegment cKey = cString(arena, key);
-      status(
-          "Adbc" + objectKind + "GetOption",
-          arg(ValueLayout.ADDRESS, object),
-          arg(ValueLayout.ADDRESS, cKey),
-          arg(ValueLayout.ADDRESS, buffer),
-          arg(ValueLayout.ADDRESS, length));
-      long resultLength = length.get(C_SIZE_T, 0);
-      if (resultLength > buffer.byteSize()) {
-        throw AdbcException.invalidArgument(
-            "ADBC option value exceeds the FFM driver's 64 KiB string limit: " + key);
-      }
-      byte[] bytes = buffer.asSlice(0, resultLength).toArray(ValueLayout.JAVA_BYTE);
-      int nul = 0;
-      while (nul < bytes.length && bytes[nul] != 0) {
-        nul++;
-      }
-      return new String(bytes, 0, nul, StandardCharsets.UTF_8);
-    }
+    byte[] bytes = getBuffer("Adbc" + objectKind + "GetOption", object, key);
+    int end = bytes.length;
+    if (end > 0 && bytes[end - 1] == 0) end--;
+    return new String(bytes, 0, end, StandardCharsets.UTF_8);
   }
 
   static long getOptionInt(String objectKind, MemorySegment object, String key)
@@ -339,35 +366,30 @@ final class NativeAdbc {
 
   static byte[] getOptionBytes(String objectKind, MemorySegment object, String key)
       throws AdbcException {
+    return getBuffer("Adbc" + objectKind + "GetOptionBytes", object, key);
+  }
+
+  private static byte[] getBuffer(String function, MemorySegment object, String key)
+      throws AdbcException {
     try (Arena arena = Arena.ofConfined()) {
       MemorySegment length = arena.allocate(C_SIZE_T);
-      length.set(C_SIZE_T, 0, 0);
       MemorySegment cKey = cString(arena, key);
-      MemorySegment probe = arena.allocate(1, 1);
-      status(
-          "Adbc" + objectKind + "GetOptionBytes",
-          arg(ValueLayout.ADDRESS, object),
-          arg(ValueLayout.ADDRESS, cKey),
-          arg(ValueLayout.ADDRESS, probe),
-          arg(ValueLayout.ADDRESS, length));
-      long required = length.get(C_SIZE_T, 0);
-      if (required < 0 || required > Integer.MAX_VALUE) {
-        throw AdbcException.invalidArgument(
-            "Invalid byte option size for " + key + ": " + required);
+      long capacity = 256;
+      for (int attempt = 0; attempt < 2; attempt++) {
+        MemorySegment data = arena.allocate(capacity);
+        length.set(C_SIZE_T, 0, capacity);
+        status(
+            function,
+            arg(ValueLayout.ADDRESS, object),
+            arg(ValueLayout.ADDRESS, cKey),
+            arg(ValueLayout.ADDRESS, data),
+            arg(ValueLayout.ADDRESS, length));
+        long actual = length.get(C_SIZE_T, 0);
+        if (actual < 0 || actual > Integer.MAX_VALUE) break;
+        if (actual <= capacity) return data.asSlice(0, actual).toArray(ValueLayout.JAVA_BYTE);
+        capacity = actual;
       }
-      MemorySegment bytes = arena.allocate(Math.max(required, 1), 1);
-      length.set(C_SIZE_T, 0, required);
-      status(
-          "Adbc" + objectKind + "GetOptionBytes",
-          arg(ValueLayout.ADDRESS, object),
-          arg(ValueLayout.ADDRESS, cKey),
-          arg(ValueLayout.ADDRESS, bytes),
-          arg(ValueLayout.ADDRESS, length));
-      long actual = length.get(C_SIZE_T, 0);
-      if (actual > required) {
-        throw AdbcException.invalidArgument("Byte option changed size while being read: " + key);
-      }
-      return bytes.asSlice(0, actual).toArray(ValueLayout.JAVA_BYTE);
+      throw AdbcException.invalidArgument("Invalid or changing option size for " + key);
     }
   }
 
@@ -393,8 +415,8 @@ final class NativeAdbc {
     }
   }
 
-  static void setOptionBytes(
-      String objectKind, MemorySegment object, String key, byte[] value) throws AdbcException {
+  static void setOptionBytes(String objectKind, MemorySegment object, String key, byte[] value)
+      throws AdbcException {
     try (Arena arena = Arena.ofConfined()) {
       MemorySegment bytes = arena.allocate(value.length, 1);
       if (value.length > 0) {
@@ -405,7 +427,7 @@ final class NativeAdbc {
           arg(ValueLayout.ADDRESS, object),
           arg(ValueLayout.ADDRESS, cString(arena, key)),
           arg(ValueLayout.ADDRESS, bytes),
-          arg(C_SIZE_T, value.length));
+          arg(C_SIZE_T, (long) value.length));
     }
   }
 
@@ -451,8 +473,10 @@ final class NativeAdbc {
     try (Arena arena = Arena.ofConfined()) {
       MemorySegment types = MemorySegment.NULL;
       if (tableTypes != null) {
-        types = arena.allocate((long) (tableTypes.length + 1) * ValueLayout.ADDRESS.byteSize(),
-            ValueLayout.ADDRESS.byteAlignment());
+        types =
+            arena.allocate(
+                (long) (tableTypes.length + 1) * ValueLayout.ADDRESS.byteSize(),
+                ValueLayout.ADDRESS.byteAlignment());
         for (int i = 0; i < tableTypes.length; i++) {
           types.setAtIndex(ValueLayout.ADDRESS, i, cString(arena, tableTypes[i]));
         }
@@ -532,6 +556,41 @@ final class NativeAdbc {
         arg(ValueLayout.ADDRESS, pointer(outputAddress)));
   }
 
+  record Partitions(long rows, List<PartitionDescriptor> descriptors) {}
+
+  static Partitions executePartitions(MemorySegment statement, long schema) throws AdbcException {
+    try (Arena arena = Arena.ofConfined()) {
+      MemorySegment partitions = arena.allocate(PARTITIONS);
+      MemorySegment rows = arena.allocateFrom(C_INT64, -1L);
+      try {
+        status(
+            "AdbcStatementExecutePartitions",
+            arg(ValueLayout.ADDRESS, statement),
+            arg(ValueLayout.ADDRESS, pointer(schema)),
+            arg(ValueLayout.ADDRESS, partitions),
+            arg(ValueLayout.ADDRESS, rows));
+        int count = Math.toIntExact(partitions.get(C_SIZE_T, 0));
+        List<PartitionDescriptor> descriptors = new ArrayList<>();
+        if (count > 0) {
+          MemorySegment addresses = partitions.get(ValueLayout.ADDRESS, 8).reinterpret(count * 8L);
+          MemorySegment lengths = partitions.get(ValueLayout.ADDRESS, 16).reinterpret(count * 8L);
+          for (int i = 0; i < count; i++) {
+            long length = lengths.getAtIndex(C_SIZE_T, i);
+            byte[] copy =
+                addresses
+                    .getAtIndex(ValueLayout.ADDRESS, i)
+                    .reinterpret(length)
+                    .toArray(ValueLayout.JAVA_BYTE);
+            descriptors.add(new PartitionDescriptor(ByteBuffer.wrap(copy)));
+          }
+        }
+        return new Partitions(rows.get(C_INT64, 0), descriptors);
+      } finally {
+        release(partitions, 32);
+      }
+    }
+  }
+
   private static Arg arg(MemoryLayout layout, Object value) {
     return new Arg(layout, value);
   }
@@ -540,7 +599,8 @@ final class NativeAdbc {
 
   private static void status(String name, Arg... arguments) throws AdbcException {
     try (Arena arena = Arena.ofConfined()) {
-      MemorySegment error = arena.allocate(ERROR_LAYOUT).fill((byte) 0);
+      MemorySegment error = arena.allocate(ERROR_LAYOUT);
+      error.set(C_INT, ERROR_VENDOR_OFFSET, Integer.MIN_VALUE); // ADBC_ERROR_INIT
       List<MemoryLayout> layouts = new ArrayList<>(arguments.length + 1);
       List<Object> values = new ArrayList<>(arguments.length + 1);
       for (Arg argument : arguments) {
@@ -555,19 +615,30 @@ final class NativeAdbc {
       if (code == 0) {
         return;
       }
-      MemorySegment messagePointer = error.get(ValueLayout.ADDRESS, ERROR_MESSAGE_OFFSET);
-      String message =
-          messagePointer.equals(MemorySegment.NULL)
-              ? name + " failed"
-              : messagePointer.reinterpret(64 * 1024L).getString(0);
-      String sqlState = readSqlState(error);
-      int vendorCode = error.get(C_INT, ERROR_VENDOR_OFFSET);
-      AdbcStatusCode javaCode =
-          code > 0 && code <= AdbcStatusCode.values().length
-              ? AdbcStatusCode.values()[code - 1]
-              : AdbcStatusCode.UNKNOWN;
-      releaseError(error);
-      throw new AdbcException(message, null, javaCode, sqlState, vendorCode);
+      try {
+        MemorySegment messagePointer = error.get(ValueLayout.ADDRESS, ERROR_MESSAGE_OFFSET);
+        String message =
+            messagePointer.equals(MemorySegment.NULL)
+                ? name + " failed"
+                : messagePointer.reinterpret(Long.MAX_VALUE).getString(0);
+        String sqlState = readSqlState(error);
+        int vendorCode = error.get(C_INT, ERROR_VENDOR_OFFSET);
+        AdbcStatusCode javaCode =
+            code > 0 && code <= AdbcStatusCode.values().length
+                ? AdbcStatusCode.values()[code - 1]
+                : AdbcStatusCode.UNKNOWN;
+        AdbcException failure = new AdbcException(message, null, javaCode, sqlState, vendorCode);
+        if (vendorCode == Integer.MIN_VALUE && lookup.find("AdbcErrorGetDetailCount").isPresent()) {
+          try {
+            failure = failure.withDetails(details(arena, error));
+          } catch (Throwable secondary) {
+            failure.addSuppressed(secondary);
+          }
+        }
+        throw failure;
+      } finally {
+        release(error, ERROR_RELEASE_OFFSET);
+      }
     } catch (AdbcException e) {
       throw e;
     } catch (Throwable e) {
@@ -575,9 +646,36 @@ final class NativeAdbc {
     }
   }
 
+  private static List<ErrorDetail> details(Arena arena, MemorySegment error) throws Throwable {
+    int count =
+        (int)
+            invoke(
+                "AdbcErrorGetDetailCount",
+                FunctionDescriptor.of(C_INT, ValueLayout.ADDRESS),
+                error);
+    List<ErrorDetail> result = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      MemorySegment detail =
+          (MemorySegment)
+              invoke(
+                  "AdbcErrorGetDetail",
+                  FunctionDescriptor.of(DETAIL, ValueLayout.ADDRESS, C_INT),
+                  arena,
+                  error,
+                  i);
+      MemorySegment key = detail.get(ValueLayout.ADDRESS, 0);
+      if (key.address() != 0) {
+        long size = detail.get(C_SIZE_T, 16);
+        byte[] bytes =
+            detail.get(ValueLayout.ADDRESS, 8).reinterpret(size).toArray(ValueLayout.JAVA_BYTE);
+        result.add(new ErrorDetail(key.reinterpret(Long.MAX_VALUE).getString(0), bytes));
+      }
+    }
+    return result;
+  }
+
   private static String readSqlState(MemorySegment error) {
-    byte[] bytes =
-        error.asSlice(ERROR_SQLSTATE_OFFSET, 5).toArray(ValueLayout.JAVA_BYTE);
+    byte[] bytes = error.asSlice(ERROR_SQLSTATE_OFFSET, 5).toArray(ValueLayout.JAVA_BYTE);
     int length = 0;
     while (length < bytes.length && bytes[length] != 0) {
       length++;
@@ -585,26 +683,35 @@ final class NativeAdbc {
     return length == 0 ? null : new String(bytes, 0, length, StandardCharsets.US_ASCII);
   }
 
-  private static void releaseError(MemorySegment error) throws Throwable {
-    MemorySegment release = error.get(ValueLayout.ADDRESS, ERROR_RELEASE_OFFSET);
-    if (!release.equals(MemorySegment.NULL)) {
-      MethodHandle handle =
-          LINKER.downcallHandle(release, FunctionDescriptor.of(C_STATUS, ValueLayout.ADDRESS));
-      handle.invokeWithArguments(error);
+  private static void release(MemorySegment object, long offset) throws AdbcException {
+    MemorySegment callback = object.get(ValueLayout.ADDRESS, offset);
+    if (callback.address() != 0) {
+      try {
+        LINKER
+            .downcallHandle(callback, FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+            .invokeExact(object);
+      } catch (Throwable e) {
+        throw AdbcException.internal("Failed to release ADBC data").withCause(e);
+      }
     }
   }
 
-  private static Object invoke(
-      String name, FunctionDescriptor descriptor, List<Object> arguments) throws Throwable {
-    MemorySegment address =
-        LOOKUP.find(name)
-            .orElseThrow(() -> new UnsatisfiedLinkError("Missing ADBC symbol: " + name));
-    MethodHandle handle = LINKER.downcallHandle(address, descriptor);
+  private static Object invoke(String name, FunctionDescriptor descriptor, List<Object> arguments)
+      throws Throwable {
+    MethodHandle handle = FUNCTIONS.get(name);
+    if (handle == null) {
+      MemorySegment address =
+          lookup
+              .find(name)
+              .orElseThrow(() -> AdbcException.notImplemented("Missing ADBC symbol: " + name));
+      handle =
+          FUNCTIONS.computeIfAbsent(name, ignored -> LINKER.downcallHandle(address, descriptor));
+    }
     return handle.invokeWithArguments(arguments);
   }
 
-  private static Object invoke(
-      String name, FunctionDescriptor descriptor, Object... arguments) throws Throwable {
+  private static Object invoke(String name, FunctionDescriptor descriptor, Object... arguments)
+      throws Throwable {
     return invoke(name, descriptor, List.of(arguments));
   }
 }

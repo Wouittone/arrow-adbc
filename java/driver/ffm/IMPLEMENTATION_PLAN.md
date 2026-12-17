@@ -21,7 +21,7 @@
 **Status** — Proposal for [ADBC #5071](https://github.com/apache/arrow-adbc/issues/5071).
 No release or JNI retirement date has been agreed.
 
-Publish `org.apache.arrow.adbc:adbc-driver-ffm` as an opt-in JDK 22+
+Publish `org.apache.arrow.adbc:adbc-driver-ffm` as an opt-in JDK 25+
 artifact. The first milestone is a SQLite query from a standalone Maven
 consumer using an installed shared ADBC driver manager and no ADBC JNI
 wrapper. Keep the existing Java 11 baseline for shared modules.
@@ -34,11 +34,11 @@ Measure that tradeoff before recommending migration.
 
 ## Starting point
 
-The fork already has a [prototype](src/main/java/org/apache/arrow/adbc/driver/ffm/)
-and a service provider declaration. It has no module POM or validation suite.
+The initial branch had a [prototype](src/main/java/org/apache/arrow/adbc/driver/ffm/)
+and a service provider declaration. It lacked a module POM and validation suite.
 Treat its signatures and ownership assumptions as unverified. In particular,
-the prototype sets a process-wide property during database open, resolves
-the manager once in a static initializer, assumes a 64-bit ABI and delegates
+the prototype set a process-wide property during database open, resolved
+the manager once in a static initializer, assumed a 64-bit ABI and delegated
 Arrow exchange to `org.apache.arrow.c.Data`.
 
 The first release can continue using Arrow Java's existing memory and C Data
@@ -51,7 +51,7 @@ duplicate either in this driver or claim an end-to-end JNI-free stack.
 
 - Add an explicit `ffm` profile in the [Java reactor](../../pom.xml). Include
   the driver and, once ready, a separate non-published validation module.
-  Manage the driver version alongside JNI. Set compiler release 22 only for
+  Manage the driver version alongside JNI. Set compiler release 25 only for
   FFM modules and fail early with a clear message on older build JDKs.
 - Follow the JNI module's dependency scopes for ADBC core, Java driver
   manager, Arrow vectors, memory and C Data. Keep JNI driver classes and
@@ -61,7 +61,7 @@ duplicate either in this driver or claim an end-to-end JNI-free stack.
   Listing providers must work without loading a native manager. Test with
   both artifacts present and require explicit selection of the provider.
 
-**Exit criterion** — Build with JDK 22 and 25 without preview features.
+**Exit criterion** — Build with JDK 25 without preview features.
 Inspect the published POM and JAR in a local Maven repository. Confirm
 default and JNI-only builds on older supported JDKs still exclude FFM.
 
@@ -132,7 +132,7 @@ by the underlying driver.
 Run SQLite first, then the existing PostgreSQL, Flight SQL, SQL Server and
 multi-driver scenarios where supported. Add dedicated Java CI jobs using
 a shared manager and real drivers on Linux, macOS and Windows. Exercise
-JDK 22 and 25 and document the OS and architecture pairs actually verified.
+JDK 25 and document the OS and architecture pairs actually verified.
 
 **Release criterion** — Stage the artifact through the Java release process.
 Run a clean external consumer against the staged coordinates without the
@@ -152,6 +152,6 @@ multi-batch throughput. Make no performance claim without measurements.
 2. Propose deprecation separately after parity, reliable packaging, a tested
    migration guide and maintainer agreement. Reassess Arrow memory and C
    Data readiness and disclose remaining native dependencies.
-3. Consider removal only after ADBC drops support for JDK 21 and earlier,
+3. Consider removal only after ADBC drops support for all JDKs below 25,
    the agreed deprecation period has elapsed and supported users have a
    migration path. A vendor's JDK 21 support date alone does not trigger it.

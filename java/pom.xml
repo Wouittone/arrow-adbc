@@ -141,6 +141,11 @@
       </dependency>
       <dependency>
         <groupId>org.apache.arrow.adbc</groupId>
+        <artifactId>adbc-driver-ffm</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.arrow.adbc</groupId>
         <artifactId>adbc-driver-jni</artifactId>
         <version>${project.version}</version>
       </dependency>
@@ -339,6 +344,13 @@
       </build>
     </profile>
 
+    <profile>
+      <id>ffm</id>
+      <modules>
+        <module>driver/ffm</module>
+        <module>driver/ffm-validation</module>
+      </modules>
+    </profile>
     <profile>
       <id>jni</id>
       <modules>

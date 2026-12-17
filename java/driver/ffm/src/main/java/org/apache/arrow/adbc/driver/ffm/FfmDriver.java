@@ -26,7 +26,7 @@ import org.apache.arrow.adbc.core.AdbcDriver;
 import org.apache.arrow.adbc.core.AdbcException;
 import org.apache.arrow.memory.BufferAllocator;
 
-/** Java 22+ FFM binding to the ADBC C driver manager. */
+/** Java 25+ FFM binding to the ADBC C driver manager. */
 public final class FfmDriver implements AdbcDriver {
   /** Driver-manager dynamic library path override. */
   public static final String PARAM_MANAGER_PATH = "ffm.manager_path";
@@ -39,6 +39,11 @@ public final class FfmDriver implements AdbcDriver {
 
   private final BufferAllocator allocator;
 
+  /**
+   * Create a driver. The native manager is loaded on the first database open.
+   *
+   * @param allocator caller-owned allocator that must outlive the database and its results
+   */
   public FfmDriver(BufferAllocator allocator) {
     this.allocator = Objects.requireNonNull(allocator, "allocator");
   }
@@ -48,6 +53,7 @@ public final class FfmDriver implements AdbcDriver {
     Objects.requireNonNull(parameters, "parameters");
     Map<String, String> nativeParameters = new LinkedHashMap<>();
     String additionalSearchPath = null;
+    String managerPath = System.getProperty("arrow.adbc.driver.ffm.manager.path");
     for (Map.Entry<String, Object> parameter : parameters.entrySet()) {
       if (!(parameter.getValue() instanceof String)) {
         throw AdbcException.invalidArgument(
@@ -58,8 +64,7 @@ public final class FfmDriver implements AdbcDriver {
         key = key.substring("ffm.".length());
       }
       if (key.equals("manager_path")) {
-        System.setProperty(
-            "arrow.adbc.driver.ffm.manager.path", (String) parameter.getValue());
+        managerPath = (String) parameter.getValue();
         continue;
       }
       if (key.equals("additional_manifest_search_path")) {
@@ -69,6 +74,7 @@ public final class FfmDriver implements AdbcDriver {
       nativeParameters.put(key, (String) parameter.getValue());
     }
 
+    NativeAdbc.load(managerPath);
     Arena arena = NativeAdbc.newObjectArena();
     MemorySegment database = NativeAdbc.newAdbcObject(arena);
     boolean allocated = false;

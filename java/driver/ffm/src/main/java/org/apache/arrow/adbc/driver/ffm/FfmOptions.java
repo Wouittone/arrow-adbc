@@ -54,8 +54,8 @@ final class FfmOptions {
     return key.cast(value);
   }
 
-  static <T> void set(
-      String kind, MemorySegment object, TypedKey<T> key, T value) throws AdbcException {
+  static <T> void set(String kind, MemorySegment object, TypedKey<T> key, T value)
+      throws AdbcException {
     if (value == null || value instanceof String) {
       NativeAdbc.setOption(kind, object, key.getKey(), (String) value);
     } else if (value instanceof Integer) {

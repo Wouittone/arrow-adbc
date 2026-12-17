@@ -19,8 +19,8 @@ package org.apache.arrow.adbc.driver.ffm;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.apache.arrow.adbc.core.AdbcConnection;
 import org.apache.arrow.adbc.core.AdbcDatabase;
 import org.apache.arrow.adbc.core.AdbcException;
@@ -31,8 +31,8 @@ final class FfmDatabase implements AdbcDatabase {
   private final BufferAllocator allocator;
   private final Arena arena;
   private final MemorySegment handle;
-  private final Set<FfmConnection> connections = new LinkedHashSet<>();
-  private boolean closed;
+  private final Set<FfmConnection> connections = ConcurrentHashMap.newKeySet();
+  private volatile boolean closed;
 
   FfmDatabase(BufferAllocator allocator, Arena arena, MemorySegment handle) {
     this.allocator = allocator;
@@ -69,20 +69,18 @@ final class FfmDatabase implements AdbcDatabase {
     }
   }
 
-  synchronized void release(FfmConnection connection) {
+  void release(FfmConnection connection) {
     connections.remove(connection);
   }
 
   @Override
-  public void close() throws AdbcException {
+  public synchronized void close() throws AdbcException {
     ArrayList<FfmConnection> openConnections;
-    synchronized (this) {
-      if (closed) {
-        return;
-      }
-      closed = true;
-      openConnections = new ArrayList<>(connections);
+    if (closed) {
+      return;
     }
+    closed = true;
+    openConnections = new ArrayList<>(connections);
     AdbcException failure = null;
     for (FfmConnection connection : openConnections) {
       try {
@@ -123,7 +121,7 @@ final class FfmDatabase implements AdbcDatabase {
     FfmOptions.set("Database", handle, key, value);
   }
 
-  synchronized void ensureOpen() throws AdbcException {
+  void ensureOpen() throws AdbcException {
     if (closed) {
       throw AdbcException.invalidState("[ffm] database is closed");
     }
