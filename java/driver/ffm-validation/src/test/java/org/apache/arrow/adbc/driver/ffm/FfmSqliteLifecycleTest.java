@@ -20,6 +20,7 @@ package org.apache.arrow.adbc.driver.ffm;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -33,7 +34,10 @@ import org.apache.arrow.adbc.drivermanager.AdbcDriverManager;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.util.Text;
+import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 @EnabledIfSystemProperty(named = "adbc.sqlite.path", matches = ".+")
@@ -189,11 +193,10 @@ class FfmSqliteLifecycleTest {
             if (i % 2 == 0) continue;
             assertThat(reader.loadNextBatch()).as("First result batch").isTrue();
             var root = reader.getVectorSchemaRoot();
-            assertThat(root.getVector(0).getObject(0)).as("Integer result").isEqualTo(42L);
-            assertThat(root.getVector(1).isNull(0)).as("Null result").isTrue();
-            assertThat(root.getVector(2).getObject(0).toString())
-                .as("UTF-8 result")
-                .isEqualTo("café");
+            assertThat(root.getFieldVectors())
+                .as("First row in iteration %d", i)
+                .extracting(vector -> vector.getObject(0))
+                .containsExactly(42L, null, new Text("café"));
           }
         }
       }
@@ -233,44 +236,62 @@ class FfmSqliteLifecycleTest {
       info.close();
       statement.close();
       connection.close();
-      assertClosed("execute after parent close", statement::executeQuery);
-      assertClosed("prepare after parent close", statement::prepare);
-      assertClosed("cancel after parent close", statement::cancel);
-      assertClosed("SQL after parent close", () -> statement.setSqlQuery("SELECT 1"));
-      assertClosed("metadata after parent close", connection::getInfo);
-      assertClosed("catalog after parent close", connection::getCurrentCatalog);
-      assertClosed("schema after parent close", connection::getCurrentDbSchema);
-      assertClosed("table types after parent close", connection::getTableTypes);
-      assertClosed(
-          "table schema after parent close", () -> connection.getTableSchema(null, null, "sample"));
-      assertClosed("transaction state after parent close", connection::getAutoCommit);
-      assertClosed("isolation after parent close", connection::getIsolationLevel);
-      assertClosed("read only after parent close", connection::getReadOnly);
-      assertClosed("commit after parent close", connection::commit);
-      assertClosed("rollback after parent close", connection::rollback);
-      assertClosed("new connection after database close", db::connect);
-      assertClosed("new statement after parent close", connection::createStatement);
-      assertClosed("change auto commit after parent close", () -> connection.setAutoCommit(true));
-      assertClosed("update after parent close", statement::executeUpdate);
-      assertClosed("parameter schema after parent close", statement::getParameterSchema);
-      assertClosed("bind stream after parent close", () -> statement.bind((ArrowReader) null));
-      assertClosed("bind root after parent close", () -> statement.bind((VectorSchemaRoot) null));
-      assertClosed(
-          "set option after parent close",
-          () -> statement.setOption(new TypedKey<>("key", String.class), "value"));
-      assertClosed(
-          "get option after parent close",
-          () -> statement.getOption(new TypedKey<>("key", String.class)));
     }
   }
 
-  private static void assertClosed(
+  @TestFactory
+  List<DynamicTest> operationsAfterParentClose() throws Exception {
+    try (var allocator = new RootAllocator();
+        var db = new FfmSqliteQuirks().initDatabase(allocator)) {
+      var connection = db.connect();
+      var statement = connection.createStatement();
+      // The factory closes the database before JUnit invokes any of these operations.
+      return List.of(
+          closedOperation("execute after parent close", statement::executeQuery),
+          closedOperation("prepare after parent close", statement::prepare),
+          closedOperation("cancel after parent close", statement::cancel),
+          closedOperation("SQL after parent close", () -> statement.setSqlQuery("SELECT 1")),
+          closedOperation("metadata after parent close", connection::getInfo),
+          closedOperation("catalog after parent close", connection::getCurrentCatalog),
+          closedOperation("schema after parent close", connection::getCurrentDbSchema),
+          closedOperation("table types after parent close", connection::getTableTypes),
+          closedOperation(
+              "table schema after parent close",
+              () -> connection.getTableSchema(null, null, "sample")),
+          closedOperation("transaction state after parent close", connection::getAutoCommit),
+          closedOperation("isolation after parent close", connection::getIsolationLevel),
+          closedOperation("read only after parent close", connection::getReadOnly),
+          closedOperation("commit after parent close", connection::commit),
+          closedOperation("rollback after parent close", connection::rollback),
+          closedOperation("new connection after database close", db::connect),
+          closedOperation("new statement after parent close", connection::createStatement),
+          closedOperation(
+              "change auto commit after parent close", () -> connection.setAutoCommit(true)),
+          closedOperation("update after parent close", statement::executeUpdate),
+          closedOperation("parameter schema after parent close", statement::getParameterSchema),
+          closedOperation(
+              "bind stream after parent close", () -> statement.bind((ArrowReader) null)),
+          closedOperation(
+              "bind root after parent close", () -> statement.bind((VectorSchemaRoot) null)),
+          closedOperation(
+              "set option after parent close",
+              () -> statement.setOption(new TypedKey<>("key", String.class), "value")),
+          closedOperation(
+              "get option after parent close",
+              () -> statement.getOption(new TypedKey<>("key", String.class))));
+    }
+  }
+
+  private static DynamicTest closedOperation(
       String description, org.assertj.core.api.ThrowableAssert.ThrowingCallable operation) {
-    assertThatExceptionOfType(AdbcException.class)
-        .as(description)
-        .isThrownBy(operation)
-        .extracting(AdbcException::getStatus)
-        .as(description + " status")
-        .isEqualTo(AdbcStatusCode.INVALID_STATE);
+    return DynamicTest.dynamicTest(
+        description,
+        () ->
+            assertThatExceptionOfType(AdbcException.class)
+                .as(description)
+                .isThrownBy(operation)
+                .extracting(AdbcException::getStatus)
+                .as(description + " status")
+                .isEqualTo(AdbcStatusCode.INVALID_STATE));
   }
 }

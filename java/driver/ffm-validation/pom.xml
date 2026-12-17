@@ -36,6 +36,7 @@
     <maven.compiler.target>25</maven.compiler.target>
     <maven.compiler.release>25</maven.compiler.release>
     <maven.deploy.skip>true</maven.deploy.skip>
+    <ffm.jar>${project.basedir}/../ffm/target/adbc-driver-ffm-${project.version}.jar</ffm.jar>
   </properties>
 
   <dependencies>
@@ -77,7 +78,14 @@
       <plugin>
         <artifactId>maven-surefire-plugin</artifactId>
         <configuration>
-          <argLine>${surefireArgLine} --enable-native-access=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED</argLine>
+          <argLine>
+            ${surefireArgLine}
+            --module-path="${ffm.jar}"
+            --add-modules=org.apache.arrow.adbc.driver.ffm
+            --patch-module=org.apache.arrow.adbc.driver.ffm="${project.build.testOutputDirectory}"
+            --enable-native-access=org.apache.arrow.adbc.driver.ffm
+            --add-opens=java.base/java.nio=ALL-UNNAMED
+          </argLine>
         </configuration>
       </plugin>
     </plugins>
@@ -110,10 +118,9 @@
               <targetTests>
                 <param>org.apache.arrow.adbc.driver.ffm.FfmSqlite*Test</param>
               </targetTests>
+              <!-- Inherit the module path and native access grant from Surefire. -->
+              <parseSurefireArgLine>true</parseSurefireArgLine>
               <jvmArgs>
-                <param>--enable-native-access=ALL-UNNAMED</param>
-                <param>--add-opens=java.base/java.nio=ALL-UNNAMED</param>
-                <param>--sun-misc-unsafe-memory-access=allow</param>
                 <param>-Darrow.adbc.driver.ffm.manager.path=${arrow.adbc.driver.ffm.manager.path}</param>
                 <param>-Dadbc.sqlite.path=${adbc.sqlite.path}</param>
               </jvmArgs>

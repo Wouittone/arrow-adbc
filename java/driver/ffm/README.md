@@ -34,15 +34,28 @@ mvn -f java/pom.xml -Pffm -pl :adbc-driver-ffm -am install
 
 Add `org.apache.arrow.adbc:adbc-driver-ffm` at the version built above and
 `org.apache.arrow:arrow-memory-netty` at the Arrow version in
-[the parent POM](../../pom.xml) to your application. For a classpath launch,
-pass `--enable-native-access=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED`.
-Arrow Java 19 can also emit Unsafe warnings on JDK 25.
+[the parent POM](../../pom.xml) to your application. To grant native access
+only to the FFM provider, put its JAR on the module path. Keep the application
+and remaining dependencies on the classpath and launch with these options.
+
+```sh
+java --module-path "$FFM_JAR" --add-modules=org.apache.arrow.adbc.driver.ffm \
+  --enable-native-access=org.apache.arrow.adbc.driver.ffm \
+  --sun-misc-unsafe-memory-access=allow \
+  --add-opens=java.base/java.nio=ALL-UNNAMED \
+  -Darrow.adbc.driver.ffm.manager.path="$MANAGER" -cp "$CLASSPATH" Example "$SQLITE"
+```
+
+The package opening allows Arrow memory to access NIO buffers. The Unsafe
+flag supports the Netty allocator on JDK 25. The native access grant covers
+only the FFM driver, so Arrow Java 19's separate C Data JNI loader still
+emits a warning when it loads its native library from the classpath.
 
 Install the shared driver manager and a native driver separately. Supply
 the manager path with `-Darrow.adbc.driver.ffm.manager.path=/absolute/path`
 and pass the native driver's absolute path as the program argument.
 This example imports only shared APIs. It works with either the JNI or
-FFM artifact as the sole native provider on the runtime classpath.
+FFM artifact as the sole native provider at runtime.
 
 ```java
 import java.util.Map;

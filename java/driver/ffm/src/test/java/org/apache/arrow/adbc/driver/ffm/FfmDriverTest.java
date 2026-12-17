@@ -34,6 +34,41 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 class FfmDriverTest {
   @Test
+  void cleanupPreservesTheOriginalFailure() {
+    var events = new java.util.ArrayList<String>();
+    var failure = new IllegalStateException("initialization");
+    var releaseFailure = AdbcException.internal("release");
+    assertThatExceptionOfType(IllegalStateException.class)
+        .as("Unchecked initialization failure")
+        .isThrownBy(
+            () -> {
+              try (var cleanup = new FfmCleanup(() -> events.add("arena"))) {
+                cleanup.releaseFirst(
+                    () -> {
+                      events.add("handle");
+                      throw releaseFailure;
+                    });
+                throw failure;
+              }
+            })
+        .isSameAs(failure);
+    assertThat(failure.getSuppressed())
+        .as("Secondary release failure")
+        .containsExactly(releaseFailure);
+    assertThat(events).as("Arena outlives native release").containsExactly("handle", "arena");
+  }
+
+  @Test
+  void nativeAccessIsScopedToTheDriverModule() {
+    var module = NativeAdbc.class.getModule();
+    assertThat(module.getName()).as("FFM module").isEqualTo("org.apache.arrow.adbc.driver.ffm");
+    assertThat(module.isNativeAccessEnabled()).as("Driver native access").isTrue();
+    assertThat(module.getClassLoader().getUnnamedModule().isNativeAccessEnabled())
+        .as("Classpath native access")
+        .isFalse();
+  }
+
+  @Test
   void discoverAndValidateBeforeLoading() {
     var provider =
         ServiceLoader.load(AdbcDriverFactory.class).stream()

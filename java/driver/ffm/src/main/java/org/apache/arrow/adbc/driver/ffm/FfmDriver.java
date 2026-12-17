@@ -77,32 +77,19 @@ public final class FfmDriver implements AdbcDriver {
 
     NativeAdbc.load(managerPath);
     Arena arena = NativeAdbc.newObjectArena();
-    MemorySegment database = NativeAdbc.newAdbcObject(arena);
-    try {
+    try (var cleanup = new FfmCleanup(arena::close)) {
+      MemorySegment database = NativeAdbc.newAdbcObject(arena);
       NativeAdbc.databaseNew(database);
-      try {
-        NativeAdbc.setLoadFlags(database);
-        if (additionalSearchPath != null) {
-          NativeAdbc.setAdditionalSearchPath(database, additionalSearchPath);
-        }
-        for (Map.Entry<String, String> parameter : nativeParameters.entrySet()) {
-          NativeAdbc.databaseSetOption(database, parameter.getKey(), parameter.getValue());
-        }
-        NativeAdbc.databaseInit(database);
-        return new FfmDatabase(allocator, arena, database);
-      } catch (AdbcException | RuntimeException | Error e) {
-        try {
-          NativeAdbc.databaseRelease(database);
-        } catch (Exception releaseError) {
-          e.addSuppressed(releaseError);
-        }
-        throw e;
+      cleanup.releaseFirst(() -> NativeAdbc.databaseRelease(database));
+      NativeAdbc.setLoadFlags(database);
+      if (additionalSearchPath != null) {
+        NativeAdbc.setAdditionalSearchPath(database, additionalSearchPath);
       }
-    } catch (AdbcException | RuntimeException | Error e) {
-      arena.close();
-      if (e instanceof AdbcException failure) throw failure;
-      if (e instanceof Error error) throw error;
-      throw AdbcException.internal("[ffm] failed to initialize database").withCause(e);
+      for (Map.Entry<String, String> parameter : nativeParameters.entrySet()) {
+        NativeAdbc.databaseSetOption(database, parameter.getKey(), parameter.getValue());
+      }
+      NativeAdbc.databaseInit(database);
+      return cleanup.transfer(new FfmDatabase(allocator, arena, database));
     }
   }
 }

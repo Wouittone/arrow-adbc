@@ -50,6 +50,11 @@ final class FfmConnection implements AdbcConnection {
   private static final TypedKey<String> CURRENT_DB_SCHEMA =
       new TypedKey<>("adbc.connection.db_schema", String.class);
 
+  private static final TypedKey<String> INGEST_CATALOG =
+      new TypedKey<>("adbc.ingest.target_catalog", String.class);
+  private static final TypedKey<String> INGEST_SCHEMA =
+      new TypedKey<>("adbc.ingest.target_db_schema", String.class);
+
   private final BufferAllocator allocator;
   private final FfmDatabase parent;
   private final Arena arena;
@@ -70,26 +75,13 @@ final class FfmConnection implements AdbcConnection {
   public synchronized FfmStatement createStatement() throws AdbcException {
     ensureOpen();
     Arena statementArena = NativeAdbc.newObjectArena();
-    MemorySegment statement = NativeAdbc.newAdbcObject(statementArena);
-    try {
+    try (var cleanup = new FfmCleanup(statementArena::close)) {
+      MemorySegment statement = NativeAdbc.newAdbcObject(statementArena);
       NativeAdbc.statementNew(handle, statement);
-      try {
-        FfmStatement result = new FfmStatement(allocator, this, statementArena, statement);
-        statements.add(result);
-        return result;
-      } catch (RuntimeException | Error e) {
-        try {
-          NativeAdbc.statementRelease(statement);
-        } catch (Exception releaseError) {
-          e.addSuppressed(releaseError);
-        }
-        throw e;
-      }
-    } catch (AdbcException | RuntimeException | Error e) {
-      statementArena.close();
-      if (e instanceof AdbcException failure) throw failure;
-      if (e instanceof Error error) throw error;
-      throw AdbcException.internal("[ffm] failed to create statement").withCause(e);
+      cleanup.releaseFirst(() -> NativeAdbc.statementRelease(statement));
+      FfmStatement result = new FfmStatement(allocator, this, statementArena, statement);
+      statements.add(result);
+      return cleanup.transfer(result);
     }
   }
 
@@ -103,7 +95,7 @@ final class FfmConnection implements AdbcConnection {
   public AdbcStatement bulkIngest(
       String targetTableName, BulkIngestMode mode, IngestOption... options) throws AdbcException {
     FfmStatement statement = createStatement();
-    try {
+    try (var cleanup = new FfmCleanup(statement::close)) {
       statement.setOption(
           new TypedKey<>("adbc.ingest.target_table", String.class), targetTableName);
       statement.setOption(
@@ -115,18 +107,14 @@ final class FfmConnection implements AdbcConnection {
               statement.setOption(
                   new TypedKey<>("adbc.ingest.temporary", Boolean.class), temp.isTemporary());
           case IngestOption.TargetNamespaceIngestOption ns
-              when ns.getTargetCatalog() != null || ns.getTargetDbSchema() != null -> {
-            if (ns.getTargetCatalog() != null) {
-              statement.setOption(
-                  new TypedKey<>("adbc.ingest.target_catalog", String.class),
-                  ns.getTargetCatalog());
-            }
-            if (ns.getTargetDbSchema() != null) {
-              statement.setOption(
-                  new TypedKey<>("adbc.ingest.target_db_schema", String.class),
-                  ns.getTargetDbSchema());
-            }
+              when ns.getTargetCatalog() != null && ns.getTargetDbSchema() != null -> {
+            statement.setOption(INGEST_CATALOG, ns.getTargetCatalog());
+            statement.setOption(INGEST_SCHEMA, ns.getTargetDbSchema());
           }
+          case IngestOption.TargetNamespaceIngestOption ns when ns.getTargetCatalog() != null ->
+              statement.setOption(INGEST_CATALOG, ns.getTargetCatalog());
+          case IngestOption.TargetNamespaceIngestOption ns when ns.getTargetDbSchema() != null ->
+              statement.setOption(INGEST_SCHEMA, ns.getTargetDbSchema());
           case IngestOption.TargetNamespaceIngestOption ignored -> {
             /* Default namespace. */
           }
@@ -134,14 +122,7 @@ final class FfmConnection implements AdbcConnection {
               throw AdbcException.notImplemented("[ffm] unsupported ingest option " + option);
         }
       }
-      return statement;
-    } catch (AdbcException | RuntimeException e) {
-      try {
-        statement.close();
-      } catch (AdbcException close) {
-        e.addSuppressed(close);
-      }
-      throw e;
+      return cleanup.transfer(statement);
     }
   }
 
@@ -235,7 +216,7 @@ final class FfmConnection implements AdbcConnection {
   public synchronized ArrowReader readPartition(ByteBuffer descriptor) throws AdbcException {
     ensureOpen();
     Arena scratch = Arena.ofShared();
-    try {
+    try (var cleanup = new FfmCleanup(scratch::close)) {
       MemorySegment data =
           scratch.allocateFrom(
               java.lang.foreign.ValueLayout.JAVA_BYTE,
@@ -243,12 +224,10 @@ final class FfmConnection implements AdbcConnection {
               java.lang.foreign.ValueLayout.JAVA_BYTE,
               0,
               descriptor.remaining());
-      return importStream(
-          stream -> NativeAdbc.connectionReadPartition(handle, data, data.byteSize(), stream),
-          scratch::close);
-    } catch (AdbcException | RuntimeException e) {
-      scratch.close();
-      throw e;
+      return cleanup.transfer(
+          importStream(
+              stream -> NativeAdbc.connectionReadPartition(handle, data, data.byteSize(), stream),
+              scratch::close));
     }
   }
 

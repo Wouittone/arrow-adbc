@@ -44,27 +44,14 @@ final class FfmDatabase implements AdbcDatabase {
   public synchronized AdbcConnection connect() throws AdbcException {
     ensureOpen();
     Arena connectionArena = NativeAdbc.newObjectArena();
-    MemorySegment connection = NativeAdbc.newAdbcObject(connectionArena);
-    try {
+    try (var cleanup = new FfmCleanup(connectionArena::close)) {
+      MemorySegment connection = NativeAdbc.newAdbcObject(connectionArena);
       NativeAdbc.connectionNew(connection);
-      try {
-        NativeAdbc.connectionInit(connection, handle);
-        FfmConnection result = new FfmConnection(allocator, this, connectionArena, connection);
-        connections.add(result);
-        return result;
-      } catch (AdbcException | RuntimeException | Error e) {
-        try {
-          NativeAdbc.connectionRelease(connection);
-        } catch (Exception releaseError) {
-          e.addSuppressed(releaseError);
-        }
-        throw e;
-      }
-    } catch (AdbcException | RuntimeException | Error e) {
-      connectionArena.close();
-      if (e instanceof AdbcException failure) throw failure;
-      if (e instanceof Error error) throw error;
-      throw AdbcException.internal("[ffm] failed to initialize connection").withCause(e);
+      cleanup.releaseFirst(() -> NativeAdbc.connectionRelease(connection));
+      NativeAdbc.connectionInit(connection, handle);
+      FfmConnection result = new FfmConnection(allocator, this, connectionArena, connection);
+      connections.add(result);
+      return cleanup.transfer(result);
     }
   }
 

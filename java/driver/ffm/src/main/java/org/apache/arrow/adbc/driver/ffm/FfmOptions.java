@@ -58,10 +58,10 @@ final class FfmOptions {
     switch (value) {
       case null -> NativeAdbc.setOption(kind, object, name, null);
       case String text -> NativeAdbc.setOption(kind, object, name, text);
-      case Integer number -> NativeAdbc.setOptionInt(kind, object, name, number);
-      case Long number -> NativeAdbc.setOptionInt(kind, object, name, number);
-      case Float number -> NativeAdbc.setOptionDouble(kind, object, name, number);
-      case Double number -> NativeAdbc.setOptionDouble(kind, object, name, number);
+      case Number number when number instanceof Integer || number instanceof Long ->
+          NativeAdbc.setOptionInt(kind, object, name, number.longValue());
+      case Number number when number instanceof Float || number instanceof Double ->
+          NativeAdbc.setOptionDouble(kind, object, name, number.doubleValue());
       case Boolean flag -> NativeAdbc.setOption(kind, object, name, flag.toString());
       case byte[] bytes -> NativeAdbc.setOptionBytes(kind, object, name, bytes);
       default ->

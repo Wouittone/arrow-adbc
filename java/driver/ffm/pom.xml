@@ -88,10 +88,34 @@
   <build>
     <plugins>
       <plugin>
+        <artifactId>maven-jar-plugin</artifactId>
+        <executions>
+          <!-- The automatic module must exist before Surefire starts its JVM. -->
+          <execution>
+            <id>default-jar</id>
+            <phase>process-classes</phase>
+          </execution>
+        </executions>
+        <configuration>
+          <archive>
+            <manifestEntries>
+              <Automatic-Module-Name>org.apache.arrow.adbc.driver.ffm</Automatic-Module-Name>
+            </manifestEntries>
+          </archive>
+        </configuration>
+      </plugin>
+      <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <configuration combine.self="append">
-          <argLine>${surefireArgLine} --enable-native-access=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED</argLine>
+          <argLine>
+            ${surefireArgLine}
+            --module-path="${project.build.directory}/${project.build.finalName}.jar"
+            --add-modules=org.apache.arrow.adbc.driver.ffm
+            --patch-module=org.apache.arrow.adbc.driver.ffm="${project.build.testOutputDirectory}"
+            --enable-native-access=org.apache.arrow.adbc.driver.ffm
+            --add-opens=java.base/java.nio=ALL-UNNAMED
+          </argLine>
         </configuration>
       </plugin>
     </plugins>
