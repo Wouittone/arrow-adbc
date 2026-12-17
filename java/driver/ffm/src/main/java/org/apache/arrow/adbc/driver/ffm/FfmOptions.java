@@ -24,54 +24,48 @@ final class FfmOptions {
   private FfmOptions() {}
 
   static <T> T get(String kind, MemorySegment object, TypedKey<T> key) throws AdbcException {
-    Class<T> type = key.getType();
-    Object value;
-    if (type == String.class) {
-      value = NativeAdbc.getOption(kind, object, key.getKey());
-    } else if (type == Long.class) {
-      value = NativeAdbc.getOptionInt(kind, object, key.getKey());
-    } else if (type == Integer.class) {
-      value = Math.toIntExact(NativeAdbc.getOptionInt(kind, object, key.getKey()));
-    } else if (type == Double.class) {
-      value = NativeAdbc.getOptionDouble(kind, object, key.getKey());
-    } else if (type == Float.class) {
-      value = (float) NativeAdbc.getOptionDouble(kind, object, key.getKey());
-    } else if (type == Boolean.class) {
-      String text = NativeAdbc.getOption(kind, object, key.getKey());
-      if ("true".equalsIgnoreCase(text)) {
-        value = true;
-      } else if ("false".equalsIgnoreCase(text)) {
-        value = false;
-      } else {
-        throw AdbcException.invalidArgument(
-            "[ffm] invalid boolean option value for " + key.getKey() + ": " + text);
-      }
-    } else if (type == byte[].class) {
-      value = NativeAdbc.getOptionBytes(kind, object, key.getKey());
-    } else {
-      throw AdbcException.notImplemented("[ffm] unsupported option type " + type.getName());
-    }
+    String name = key.getKey();
+    Object value =
+        switch (key.getType()) {
+          case Class<?> type when type == String.class -> NativeAdbc.getOption(kind, object, name);
+          case Class<?> type when type == Long.class -> NativeAdbc.getOptionInt(kind, object, name);
+          case Class<?> type when type == Integer.class ->
+              Math.toIntExact(NativeAdbc.getOptionInt(kind, object, name));
+          case Class<?> type when type == Double.class ->
+              NativeAdbc.getOptionDouble(kind, object, name);
+          case Class<?> type when type == Float.class ->
+              (float) NativeAdbc.getOptionDouble(kind, object, name);
+          case Class<?> type when type == byte[].class ->
+              NativeAdbc.getOptionBytes(kind, object, name);
+          case Class<?> type when type == Boolean.class ->
+              switch (NativeAdbc.getOption(kind, object, name)) {
+                case String text when "true".equalsIgnoreCase(text) -> true;
+                case String text when "false".equalsIgnoreCase(text) -> false;
+                case String text ->
+                    throw AdbcException.invalidArgument(
+                        "[ffm] invalid boolean option value for " + name + ": " + text);
+              };
+          default ->
+              throw AdbcException.notImplemented(
+                  "[ffm] unsupported option type " + key.getType().getName());
+        };
     return key.cast(value);
   }
 
   static <T> void set(String kind, MemorySegment object, TypedKey<T> key, T value)
       throws AdbcException {
-    if (value == null || value instanceof String) {
-      NativeAdbc.setOption(kind, object, key.getKey(), (String) value);
-    } else if (value instanceof Integer) {
-      NativeAdbc.setOptionInt(kind, object, key.getKey(), (Integer) value);
-    } else if (value instanceof Long) {
-      NativeAdbc.setOptionInt(kind, object, key.getKey(), (Long) value);
-    } else if (value instanceof Float) {
-      NativeAdbc.setOptionDouble(kind, object, key.getKey(), (Float) value);
-    } else if (value instanceof Double) {
-      NativeAdbc.setOptionDouble(kind, object, key.getKey(), (Double) value);
-    } else if (value instanceof Boolean) {
-      NativeAdbc.setOption(kind, object, key.getKey(), value.toString());
-    } else if (value instanceof byte[]) {
-      NativeAdbc.setOptionBytes(kind, object, key.getKey(), (byte[]) value);
-    } else {
-      throw AdbcException.notImplemented("[ffm] unsupported option type " + value.getClass());
+    String name = key.getKey();
+    switch (value) {
+      case null -> NativeAdbc.setOption(kind, object, name, null);
+      case String text -> NativeAdbc.setOption(kind, object, name, text);
+      case Integer number -> NativeAdbc.setOptionInt(kind, object, name, number);
+      case Long number -> NativeAdbc.setOptionInt(kind, object, name, number);
+      case Float number -> NativeAdbc.setOptionDouble(kind, object, name, number);
+      case Double number -> NativeAdbc.setOptionDouble(kind, object, name, number);
+      case Boolean flag -> NativeAdbc.setOption(kind, object, name, flag.toString());
+      case byte[] bytes -> NativeAdbc.setOptionBytes(kind, object, name, bytes);
+      default ->
+          throw AdbcException.notImplemented("[ffm] unsupported option type " + value.getClass());
     }
   }
 }

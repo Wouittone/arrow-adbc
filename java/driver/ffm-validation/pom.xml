@@ -82,4 +82,60 @@
       </plugin>
     </plugins>
   </build>
+  <profiles>
+    <profile>
+      <id>ffm-pitest</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.pitest</groupId>
+            <artifactId>pitest-maven</artifactId>
+            <version>1.31.0</version>
+            <dependencies>
+              <dependency>
+                <groupId>org.pitest</groupId>
+                <artifactId>pitest-junit5-plugin</artifactId>
+                <version>1.2.3</version>
+              </dependency>
+            </dependencies>
+            <configuration>
+              <crossModule>true</crossModule>
+              <avoidCallsTo>
+                <param>org.apache.arrow.adbc.driver.ffm.NativeAdbc</param>
+              </avoidCallsTo>
+              <targetClasses>
+                <!-- Mutate Java behavior without corrupting native ABI layouts or pointers. -->
+                <param>org.apache.arrow.adbc.driver.ffm.Ffm*</param>
+              </targetClasses>
+              <targetTests>
+                <param>org.apache.arrow.adbc.driver.ffm.FfmSqlite*Test</param>
+              </targetTests>
+              <jvmArgs>
+                <param>--enable-native-access=ALL-UNNAMED</param>
+                <param>--add-opens=java.base/java.nio=ALL-UNNAMED</param>
+                <param>--sun-misc-unsafe-memory-access=allow</param>
+                <param>-Darrow.adbc.driver.ffm.manager.path=${arrow.adbc.driver.ffm.manager.path}</param>
+                <param>-Dadbc.sqlite.path=${adbc.sqlite.path}</param>
+              </jvmArgs>
+              <outputFormats>
+                <param>HTML</param>
+                <param>XML</param>
+              </outputFormats>
+              <threads>2</threads>
+              <testStrengthThreshold>85</testStrengthThreshold>
+              <coverageThreshold>55</coverageThreshold>
+            </configuration>
+            <executions>
+              <execution>
+                <phase>verify</phase>
+                <goals>
+                  <goal>mutationCoverage</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

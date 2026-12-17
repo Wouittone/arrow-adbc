@@ -17,11 +17,11 @@
 package org.apache.arrow.adbc.driver.ffm;
 
 import org.apache.arrow.adbc.core.AdbcDriver;
-import org.apache.arrow.adbc.drivermanager.AdbcDriverFactory;
+import org.apache.arrow.adbc.drivermanager.AdbcNativeDriverFactory;
 import org.apache.arrow.memory.BufferAllocator;
 
 /** Service provider for the Java FFM ADBC driver. */
-public final class FfmDriverFactory implements AdbcDriverFactory {
+public final class FfmDriverFactory implements AdbcNativeDriverFactory {
   /** Create a provider for discovery by the Java ADBC driver manager. */
   public FfmDriverFactory() {}
 

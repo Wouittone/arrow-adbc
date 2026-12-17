@@ -24,6 +24,7 @@ import java.util.Objects;
 import org.apache.arrow.adbc.core.AdbcDatabase;
 import org.apache.arrow.adbc.core.AdbcDriver;
 import org.apache.arrow.adbc.core.AdbcException;
+import org.apache.arrow.adbc.drivermanager.AdbcNativeDriverFactory;
 import org.apache.arrow.memory.BufferAllocator;
 
 /** Java 25+ FFM binding to the ADBC C driver manager. */
@@ -32,7 +33,7 @@ public final class FfmDriver implements AdbcDriver {
   public static final String PARAM_MANAGER_PATH = "ffm.manager_path";
 
   /** Driver shared library or manifest to load. */
-  public static final String PARAM_DRIVER = "driver";
+  public static final String PARAM_DRIVER = AdbcNativeDriverFactory.PARAM_DRIVER;
 
   /** Additional driver-manager manifest search paths. */
   public static final String PARAM_MANIFEST_SEARCH_PATH = "ffm.additional_manifest_search_path";
@@ -77,31 +78,30 @@ public final class FfmDriver implements AdbcDriver {
     NativeAdbc.load(managerPath);
     Arena arena = NativeAdbc.newObjectArena();
     MemorySegment database = NativeAdbc.newAdbcObject(arena);
-    boolean allocated = false;
     try {
       NativeAdbc.databaseNew(database);
-      allocated = true;
-      NativeAdbc.setLoadFlags(database);
-      if (additionalSearchPath != null) {
-        NativeAdbc.setAdditionalSearchPath(database, additionalSearchPath);
-      }
-      for (Map.Entry<String, String> parameter : nativeParameters.entrySet()) {
-        NativeAdbc.databaseSetOption(database, parameter.getKey(), parameter.getValue());
-      }
-      NativeAdbc.databaseInit(database);
-      return new FfmDatabase(allocator, arena, database);
-    } catch (AdbcException | RuntimeException e) {
-      if (allocated) {
+      try {
+        NativeAdbc.setLoadFlags(database);
+        if (additionalSearchPath != null) {
+          NativeAdbc.setAdditionalSearchPath(database, additionalSearchPath);
+        }
+        for (Map.Entry<String, String> parameter : nativeParameters.entrySet()) {
+          NativeAdbc.databaseSetOption(database, parameter.getKey(), parameter.getValue());
+        }
+        NativeAdbc.databaseInit(database);
+        return new FfmDatabase(allocator, arena, database);
+      } catch (AdbcException | RuntimeException | Error e) {
         try {
           NativeAdbc.databaseRelease(database);
         } catch (Exception releaseError) {
           e.addSuppressed(releaseError);
         }
+        throw e;
       }
+    } catch (AdbcException | RuntimeException | Error e) {
       arena.close();
-      if (e instanceof AdbcException) {
-        throw (AdbcException) e;
-      }
+      if (e instanceof AdbcException failure) throw failure;
+      if (e instanceof Error error) throw error;
       throw AdbcException.internal("[ffm] failed to initialize database").withCause(e);
     }
   }

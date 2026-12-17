@@ -205,7 +205,9 @@ final class FfmStatement implements AdbcStatement {
     try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
       long rowsAffected = NativeAdbc.statementExecuteQuery(handle, stream.memoryAddress());
       ArrowReader reader =
-          new FfmReader(allocator, Data.importArrayStream(allocator, stream), readers, () -> {});
+          new FfmReader(
+              allocator, Data.importArrayStream(allocator, stream), readers::remove, () -> {});
+      readers.add(reader);
       return new QueryResult(rowsAffected, reader);
     }
   }

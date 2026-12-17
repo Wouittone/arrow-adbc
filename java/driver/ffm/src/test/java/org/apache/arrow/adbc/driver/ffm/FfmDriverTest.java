@@ -18,7 +18,8 @@
 package org.apache.arrow.adbc.driver.ffm;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.InstanceOfAssertFactories.BYTE_ARRAY;
 
 import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
@@ -41,15 +42,16 @@ class FfmDriverTest {
             .orElseThrow();
     try (var allocator = new RootAllocator()) {
       var driver = provider.get().getDriver(allocator);
-      assertThat(
-              assertThrows(AdbcException.class, () -> driver.open(Map.of("driver", 1))).getStatus())
+      assertThatExceptionOfType(AdbcException.class)
+          .as("Non-string database parameters")
+          .isThrownBy(() -> driver.open(Map.of("driver", 1)))
+          .extracting(AdbcException::getStatus)
+          .as("Invalid driver parameter status")
           .isEqualTo(AdbcStatusCode.INVALID_ARGUMENT);
-      assertThat(
-              assertThrows(
-                      AdbcException.class,
-                      () -> driver.open(Map.of(FfmDriver.PARAM_MANAGER_PATH, "relative")))
-                  .getMessage())
-          .contains("absolute");
+      assertThatExceptionOfType(AdbcException.class)
+          .as("Relative manager library path")
+          .isThrownBy(() -> driver.open(Map.of(FfmDriver.PARAM_MANAGER_PATH, "relative")))
+          .withMessageContaining("absolute");
     }
   }
 
@@ -57,30 +59,50 @@ class FfmDriverTest {
   @EnabledIfSystemProperty(named = "adbc.fixture.path", matches = ".+")
   void copyBeforeRelease() throws Exception {
     String path = System.getProperty("adbc.fixture.path");
-    assertThat(
-            assertThrows(AdbcException.class, () -> NativeAdbc.load(path + ".missing")).getCause())
-        .isNotNull();
+    assertThatExceptionOfType(AdbcException.class)
+        .as("Missing manager preserves the loader error")
+        .isThrownBy(() -> NativeAdbc.load(path + ".missing"))
+        .withCauseInstanceOf(IllegalArgumentException.class);
     NativeAdbc.load(path);
-    assertThat(
-            assertThrows(AdbcException.class, () -> NativeAdbc.load(path + ".other")).getStatus())
+    assertThatExceptionOfType(AdbcException.class)
+        .as("Conflicting manager path")
+        .isThrownBy(() -> NativeAdbc.load(path + ".other"))
+        .extracting(AdbcException::getStatus)
+        .as("Manager cannot be replaced")
         .isEqualTo(AdbcStatusCode.INVALID_STATE);
     try (var arena = Arena.ofConfined()) {
       var database = NativeAdbc.newAdbcObject(arena);
       NativeAdbc.databaseNew(database);
-      var failure = assertThrows(AdbcException.class, () -> NativeAdbc.databaseInit(database));
-      assertThat(failure.getMessage()).isEqualTo("fixture error");
-      assertThat(failure.getSqlState()).isEqualTo("HY000");
-      assertThat(failure.getStatus()).isEqualTo(AdbcStatusCode.INVALID_ARGUMENT);
-      assertThat(failure.getDetails())
-          .singleElement()
+      assertThatExceptionOfType(AdbcException.class)
+          .as("Native database initialization error")
+          .isThrownBy(() -> NativeAdbc.databaseInit(database))
+          .withMessage("fixture error")
           .satisfies(
-              detail -> {
-                assertThat(detail.getKey()).isEqualTo("binary");
-                assertThat((byte[]) detail.getValue()).containsExactly(42, 0, 7);
-              });
+              failure ->
+                  assertThat(failure.getSqlState()).as("Five-byte SQLSTATE").isEqualTo("HY000"),
+              failure ->
+                  assertThat(failure.getStatus())
+                      .as("ADBC status mapping")
+                      .isEqualTo(AdbcStatusCode.INVALID_ARGUMENT),
+              failure ->
+                  assertThat(failure.getDetails())
+                      .as("Native error details")
+                      .singleElement()
+                      .satisfies(
+                          detail ->
+                              assertThat(detail.getKey()).as("Detail key").isEqualTo("binary"),
+                          detail ->
+                              assertThat(detail.getValue())
+                                  .as("Binary detail copied before release")
+                                  .asInstanceOf(BYTE_ARRAY)
+                                  .containsExactly(42, 0, 7)));
       var result = NativeAdbc.executePartitions(NativeAdbc.newAdbcObject(arena), 0);
-      assertThat(result.rows()).isEqualTo(17);
-      assertThat(result.descriptors().getFirst().getDescriptor())
+      assertThat(result.rows()).as("Partition row count").isEqualTo(17);
+      assertThat(result.descriptors())
+          .as("Returned partitions")
+          .singleElement()
+          .extracting(p -> p.getDescriptor())
+          .as("Descriptor copied before release")
           .isEqualTo(ByteBuffer.wrap(new byte[] {42, 0, 7}));
       // The fixture verifies both callback counts on release.
       NativeAdbc.databaseRelease(database);

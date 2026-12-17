@@ -18,7 +18,7 @@
 package org.apache.arrow.adbc.driver.ffm;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
 import org.apache.arrow.adbc.core.AdbcException;
 import org.apache.arrow.adbc.core.AdbcStatusCode;
@@ -37,21 +37,29 @@ public class FfmSqliteConnectionTest extends AbstractConnectionTest {
   @Override
   protected void currentCatalog() throws Exception {
     // SQLite reports the namespace but does not support switching it.
-    assertThat(connection.getCurrentCatalog()).isEqualTo("main");
-    assertThat(connection.getCurrentDbSchema()).isEmpty();
+    assertThat(connection.getCurrentCatalog()).as("SQLite catalog").isEqualTo("main");
+    assertThat(connection.getCurrentDbSchema()).as("SQLite schema").isEmpty();
   }
 
   @Test
   @Override
   protected void readOnly() {
-    assertThat(assertThrows(AdbcException.class, connection::getReadOnly).getStatus())
+    assertThatExceptionOfType(AdbcException.class)
+        .as("SQLite getReadOnly option")
+        .isThrownBy(connection::getReadOnly)
+        .extracting(AdbcException::getStatus)
+        .as("Missing option status")
         .isEqualTo(AdbcStatusCode.NOT_FOUND);
   }
 
   @Test
   @Override
   protected void isolationLevel() {
-    assertThat(assertThrows(AdbcException.class, connection::getIsolationLevel).getStatus())
+    assertThatExceptionOfType(AdbcException.class)
+        .as("SQLite getIsolationLevel option")
+        .isThrownBy(connection::getIsolationLevel)
+        .extracting(AdbcException::getStatus)
+        .as("Missing option status")
         .isEqualTo(AdbcStatusCode.NOT_FOUND);
   }
 }

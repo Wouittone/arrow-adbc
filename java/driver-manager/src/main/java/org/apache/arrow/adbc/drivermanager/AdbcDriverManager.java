@@ -17,6 +17,8 @@
 
 package org.apache.arrow.adbc.drivermanager;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,18 +36,46 @@ public final class AdbcDriverManager {
   private static final AdbcDriverManager INSTANCE = new AdbcDriverManager();
 
   private final ConcurrentMap<String, Function<BufferAllocator, AdbcDriver>> driverFactoryFunctions;
+  private final List<AdbcNativeDriverFactory> nativeFactories = new ArrayList<>();
 
   private AdbcDriverManager() {
+    this(ServiceLoader.load(AdbcDriverFactory.class));
+  }
+
+  AdbcDriverManager(Iterable<AdbcDriverFactory> providers) {
     driverFactoryFunctions = new ConcurrentHashMap<>();
-    final ServiceLoader<AdbcDriverFactory> serviceLoader =
-        ServiceLoader.load(AdbcDriverFactory.class);
-    for (AdbcDriverFactory driverFactory : serviceLoader) {
+    for (AdbcDriverFactory driverFactory : providers) {
       final @Nullable String className = driverFactory.getClass().getCanonicalName();
       if (className == null) {
         throw new RuntimeException("Class has no canonical name");
       }
       driverFactoryFunctions.putIfAbsent(className, driverFactory::getDriver);
+      if (driverFactory instanceof AdbcNativeDriverFactory) {
+        nativeFactories.add((AdbcNativeDriverFactory) driverFactory);
+      }
     }
+  }
+
+  /**
+   * Connect through the installed native ADBC provider.
+   *
+   * @param allocator The allocator to use.
+   * @param parameters Native database options, including {@link
+   *     AdbcNativeDriverFactory#PARAM_DRIVER}.
+   * @return The database opened by the sole native provider.
+   * @throws AdbcException if discovery is ambiguous, no provider is installed, or opening fails.
+   */
+  public AdbcDatabase connectNative(BufferAllocator allocator, Map<String, Object> parameters)
+      throws AdbcException {
+    if (nativeFactories.isEmpty()) {
+      throw new AdbcException(
+          "No native ADBC provider installed", null, AdbcStatusCode.NOT_FOUND, null, 0);
+    }
+    if (nativeFactories.size() > 1) {
+      throw AdbcException.invalidState(
+          "Multiple native ADBC providers installed. Select a factory explicitly with connect().");
+    }
+    return nativeFactories.get(0).getDriver(allocator).open(parameters);
   }
 
   /**

@@ -38,23 +38,23 @@ Add `org.apache.arrow.adbc:adbc-driver-ffm` at the version built above and
 pass `--enable-native-access=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED`.
 Arrow Java 19 can also emit Unsafe warnings on JDK 25.
 
-Install the shared driver manager and a native driver separately. The
-example takes their absolute paths as its first and second arguments.
+Install the shared driver manager and a native driver separately. Supply
+the manager path with `-Darrow.adbc.driver.ffm.manager.path=/absolute/path`
+and pass the native driver's absolute path as the program argument.
+This example imports only shared APIs. It works with either the JNI or
+FFM artifact as the sole native provider on the runtime classpath.
 
 ```java
 import java.util.Map;
-import org.apache.arrow.adbc.driver.ffm.FfmDriver;
-import org.apache.arrow.adbc.driver.ffm.FfmDriverFactory;
 import org.apache.arrow.adbc.drivermanager.AdbcDriverManager;
+import org.apache.arrow.adbc.drivermanager.AdbcNativeDriverFactory;
 import org.apache.arrow.memory.RootAllocator;
 
 class Example {
   public static void main(String[] args) throws Exception {
-    var options = Map.<String, Object>of(
-        FfmDriver.PARAM_MANAGER_PATH, args[0], FfmDriver.PARAM_DRIVER, args[1]);
+    var options = Map.<String, Object>of(AdbcNativeDriverFactory.PARAM_DRIVER, args[0]);
     try (var allocator = new RootAllocator();
-         var db = AdbcDriverManager.getInstance().connect(
-             FfmDriverFactory.class.getName(), allocator, options);
+         var db = AdbcDriverManager.getInstance().connectNative(allocator, options);
          var connection = db.connect();
          var statement = connection.createStatement()) {
       statement.setSqlQuery("SELECT 42");
@@ -76,8 +76,11 @@ native libraries and manifests. The driver can also be a manifest name.
 Set `ffm.additional_manifest_search_path` for additional search directories.
 Use string database parameters, including `uri` for drivers that accept it.
 
-For an existing JNI application, change the provider to `FfmDriverFactory`,
-replace `jni.driver` with `driver` and supply the shared manager separately.
+To migrate, use the common `driver` parameter instead of `jni.driver`.
+Applications using `connectNative` can change the runtime dependency without
+changing the application code. If both providers are installed, select one
+explicitly with `connect` and its factory name. This avoids relying on
+service discovery order.
 The original JNI provider remains supported. Close readers before reusing
 their statement. Closing a parent also closes its outstanding children.
 
@@ -98,3 +101,14 @@ in the driver's test JVM. SQLite runs in the separate validation module.
 Omitting a test library property skips its corresponding tests. See the
 [Java workflow](../../../.github/workflows/java.yml) for native builds and
 the [implementation plan](IMPLEMENTATION_PLAN.md) for release criteria.
+
+## Mutation testing
+
+Use `-Pffm,ffm-pitest` in the verification command above to run PIT against
+the Java provider classes with the SQLite tests. Use a disposable SQLite
+database. The report is in `java/driver/ffm-validation/target/pit-reports`.
+PIT excludes the low-level `NativeAdbc` bindings and calls into them because
+mutating native allocation or pointer handling can crash the JVM. The C
+fixture checks ABI layout and ownership separately. The profile requires
+at least 55% line coverage and 85% test strength among covered mutations. Check uncovered code
+and surviving mutations separately in the report.

@@ -19,6 +19,7 @@ package org.apache.arrow.adbc.driver.ffm;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.dictionary.Dictionary;
@@ -28,31 +29,37 @@ import org.apache.arrow.vector.types.pojo.Schema;
 /** A proxy {@link ArrowReader} that keeps an associated ADBC resource alive. */
 final class FfmReader extends ArrowReader {
   private final ArrowReader delegate;
-  private Set<ArrowReader> readers;
+  private final Consumer<ArrowReader> unregister;
+  private boolean closed;
   private final Runnable cleanup;
 
   FfmReader(
-      BufferAllocator allocator, ArrowReader delegate, Set<ArrowReader> readers, Runnable cleanup) {
+      BufferAllocator allocator,
+      ArrowReader delegate,
+      Consumer<ArrowReader> unregister,
+      Runnable cleanup) {
     super(allocator);
     this.delegate = delegate;
-    this.readers = readers;
+    this.unregister = unregister;
     this.cleanup = cleanup;
-    readers.add(this);
   }
 
   @Override
   public synchronized void close(boolean closeReadSource) throws IOException {
-    if (readers == null) return;
+    if (closed) return;
     if (!closeReadSource) {
       delegate.close(false);
       return;
     }
+    closed = true;
     try {
       delegate.close();
     } finally {
-      cleanup.run();
-      readers.remove(this);
-      readers = null;
+      try {
+        cleanup.run();
+      } finally {
+        unregister.accept(this);
+      }
     }
   }
 
@@ -63,7 +70,7 @@ final class FfmReader extends ArrowReader {
 
   @Override
   public synchronized boolean loadNextBatch() throws IOException {
-    if (readers == null) throw new IOException("ADBC reader is closed");
+    if (closed) throw new IOException("ADBC reader is closed");
     return delegate.loadNextBatch();
   }
 
@@ -84,7 +91,7 @@ final class FfmReader extends ArrowReader {
 
   @Override
   public synchronized VectorSchemaRoot getVectorSchemaRoot() throws IOException {
-    if (readers == null) throw new IOException("ADBC reader is closed");
+    if (closed) throw new IOException("ADBC reader is closed");
     return delegate.getVectorSchemaRoot();
   }
 

@@ -22,6 +22,8 @@ import java.util.Map;
 import org.apache.arrow.adbc.core.AdbcDatabase;
 import org.apache.arrow.adbc.core.AdbcException;
 import org.apache.arrow.adbc.driver.testsuite.SqlValidationQuirks;
+import org.apache.arrow.adbc.drivermanager.AdbcDriverManager;
+import org.apache.arrow.adbc.drivermanager.AdbcNativeDriverFactory;
 import org.apache.arrow.memory.BufferAllocator;
 
 public class FfmSqliteQuirks extends SqlValidationQuirks {
@@ -29,8 +31,9 @@ public class FfmSqliteQuirks extends SqlValidationQuirks {
   public AdbcDatabase initDatabase(BufferAllocator allocator) throws AdbcException {
     final Map<String, Object> parameters = new HashMap<>();
     parameters.put(
-        FfmDriver.PARAM_DRIVER, System.getProperty("adbc.sqlite.path", "adbc_driver_sqlite"));
-    return new FfmDriver(allocator).open(parameters);
+        AdbcNativeDriverFactory.PARAM_DRIVER,
+        System.getProperty("adbc.sqlite.path", "adbc_driver_sqlite"));
+    return AdbcDriverManager.getInstance().connectNative(allocator, parameters);
   }
 
   @Override
