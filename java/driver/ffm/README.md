@@ -65,9 +65,10 @@ import org.apache.arrow.memory.RootAllocator;
 
 class Example {
   public static void main(String[] args) throws Exception {
+    var driverManager = AdbcDriverManager.getInstance();
     var options = Map.<String, Object>of(AdbcNativeDriverFactory.PARAM_DRIVER, args[0]);
     try (var allocator = new RootAllocator();
-         var db = AdbcDriverManager.getInstance().connectNative(allocator, options);
+         var db = driverManager.connectNative(allocator, options);
          var connection = db.connect();
          var statement = connection.createStatement()) {
       statement.setSqlQuery("SELECT 42");

@@ -247,43 +247,43 @@ class FfmSqliteLifecycleTest {
       var statement = connection.createStatement();
       // The factory closes the database before JUnit invokes any of these operations.
       return List.of(
-          closedOperation("execute after parent close", statement::executeQuery),
-          closedOperation("prepare after parent close", statement::prepare),
-          closedOperation("cancel after parent close", statement::cancel),
-          closedOperation("SQL after parent close", () -> statement.setSqlQuery("SELECT 1")),
-          closedOperation("metadata after parent close", connection::getInfo),
-          closedOperation("catalog after parent close", connection::getCurrentCatalog),
-          closedOperation("schema after parent close", connection::getCurrentDbSchema),
-          closedOperation("table types after parent close", connection::getTableTypes),
+          closedOperation(statement::executeQuery, "execute after parent close"),
+          closedOperation(statement::prepare, "prepare after parent close"),
+          closedOperation(statement::cancel, "cancel after parent close"),
+          closedOperation(() -> statement.setSqlQuery("SELECT 1"), "SQL after parent close"),
+          closedOperation(connection::getInfo, "metadata after parent close"),
+          closedOperation(connection::getCurrentCatalog, "catalog after parent close"),
+          closedOperation(connection::getCurrentDbSchema, "schema after parent close"),
+          closedOperation(connection::getTableTypes, "table types after parent close"),
           closedOperation(
-              "table schema after parent close",
-              () -> connection.getTableSchema(null, null, "sample")),
-          closedOperation("transaction state after parent close", connection::getAutoCommit),
-          closedOperation("isolation after parent close", connection::getIsolationLevel),
-          closedOperation("read only after parent close", connection::getReadOnly),
-          closedOperation("commit after parent close", connection::commit),
-          closedOperation("rollback after parent close", connection::rollback),
-          closedOperation("new connection after database close", db::connect),
-          closedOperation("new statement after parent close", connection::createStatement),
+              () -> connection.getTableSchema(null, null, "sample"),
+              "table schema after parent close"),
+          closedOperation(connection::getAutoCommit, "transaction state after parent close"),
+          closedOperation(connection::getIsolationLevel, "isolation after parent close"),
+          closedOperation(connection::getReadOnly, "read only after parent close"),
+          closedOperation(connection::commit, "commit after parent close"),
+          closedOperation(connection::rollback, "rollback after parent close"),
+          closedOperation(db::connect, "new connection after database close"),
+          closedOperation(connection::createStatement, "new statement after parent close"),
           closedOperation(
-              "change auto commit after parent close", () -> connection.setAutoCommit(true)),
-          closedOperation("update after parent close", statement::executeUpdate),
-          closedOperation("parameter schema after parent close", statement::getParameterSchema),
+              () -> connection.setAutoCommit(true), "change auto commit after parent close"),
+          closedOperation(statement::executeUpdate, "update after parent close"),
+          closedOperation(statement::getParameterSchema, "parameter schema after parent close"),
           closedOperation(
-              "bind stream after parent close", () -> statement.bind((ArrowReader) null)),
+              () -> statement.bind((ArrowReader) null), "bind stream after parent close"),
           closedOperation(
-              "bind root after parent close", () -> statement.bind((VectorSchemaRoot) null)),
+              () -> statement.bind((VectorSchemaRoot) null), "bind root after parent close"),
           closedOperation(
-              "set option after parent close",
-              () -> statement.setOption(new TypedKey<>("key", String.class), "value")),
+              () -> statement.setOption(new TypedKey<>("key", String.class), "value"),
+              "set option after parent close"),
           closedOperation(
-              "get option after parent close",
-              () -> statement.getOption(new TypedKey<>("key", String.class))));
+              () -> statement.getOption(new TypedKey<>("key", String.class)),
+              "get option after parent close"));
     }
   }
 
   private static DynamicTest closedOperation(
-      String description, org.assertj.core.api.ThrowableAssert.ThrowingCallable operation) {
+      org.assertj.core.api.ThrowableAssert.ThrowingCallable operation, String description) {
     return DynamicTest.dynamicTest(
         description,
         () ->
