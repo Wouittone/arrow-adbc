@@ -18,11 +18,11 @@
 package org.apache.arrow.adbc.driver.jni;
 
 import org.apache.arrow.adbc.core.AdbcDriver;
-import org.apache.arrow.adbc.drivermanager.AdbcDriverFactory;
+import org.apache.arrow.adbc.drivermanager.AdbcNativeDriverFactory;
 import org.apache.arrow.memory.BufferAllocator;
 
 /** Constructs new JniDriver instances. */
-public class JniDriverFactory implements AdbcDriverFactory {
+public class JniDriverFactory implements AdbcNativeDriverFactory {
   @Override
   public AdbcDriver getDriver(BufferAllocator allocator) {
     return new JniDriver(allocator);
